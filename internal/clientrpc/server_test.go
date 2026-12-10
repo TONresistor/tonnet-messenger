@@ -4,15 +4,25 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/TONresistor/tonnet-messenger/internal/client"
 	"github.com/TONresistor/tonnet-messenger/internal/community"
+	"github.com/TONresistor/tonnet-messenger/internal/node"
+	"github.com/TONresistor/tonnet-messenger/internal/replica"
+	"github.com/TONresistor/tonnet-messenger/internal/roomnet"
+	"github.com/TONresistor/tonnet-messenger/internal/store"
+	"github.com/xssnick/tonutils-go/tl"
 )
 
 func TestStdioIdentityAPI(t *testing.T) {
@@ -45,7 +55,7 @@ func TestStdioIdentityAPI(t *testing.T) {
 		t.Fatalf("responses = %s", output.String())
 	}
 	info := responses[0]["result"].(map[string]any)
-	if info["room_transport"] != "ton-quic" {
+	if info["room_transport"] != "ton-quic" || info["protocol"] != "0.5.0" {
 		t.Fatalf("client info = %#v", info)
 	}
 	identity := responses[2]["result"].(map[string]any)
@@ -157,6 +167,7 @@ func TestClassifyAuthoritativeClockErrors(t *testing.T) {
 	}{
 		{client.ErrSequencerUnavailable, "SEQUENCER_UNAVAILABLE", -32030},
 		{client.ErrSequencerClockSkew, "CLOCK_SKEW", -32031},
+		{client.ErrProtocol, "PROTOCOL_ERROR", -32034},
 	}
 	for _, test := range tests {
 		got := classify(test.err)
@@ -200,5 +211,353 @@ func TestPendingMethodsPreserveExistingRPC(t *testing.T) {
 	}
 	if _, failure := server.dispatch(context.Background(), "room.retryPending", parameters); failure == nil {
 		t.Fatal("retry without connected room accepted")
+	}
+}
+
+func rpcTestKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func TestRoomJoinRejectsV2StateAsProtocolError(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		name := "bare V2"
+		if wrapped {
+			name = "V2 inside result"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			room, node := rpcTestKey(t), rpcTestKey(t)
+			genesis, err := community.NewGenesis(room, node, time.Now(), "Room", "", true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hash, err := genesis.Hash()
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := community.SignRoomState(room, community.RoomState{
+				RoomID: genesis.RoomKey, RevisionHash: hash, Name: genesis.Name, WritePolicy: genesis.WritePolicy,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacy, err := community.Encode(old)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wrapped {
+				stats := community.RoomStats{NodeRole: community.NodeRoleSequencer, Ready: true, ReplicaHash: community.Zero256()}
+				outer, err := community.Encode(community.RoomStateResult{State: community.RoomStateV3{
+					RoomID: genesis.RoomKey, RevisionHash: hash, Name: genesis.Name, WritePolicy: genesis.WritePolicy,
+				}, Stats: stats})
+				if err != nil {
+					t.Fatal(err)
+				}
+				statsRaw, err := community.Encode(stats)
+				if err != nil {
+					t.Fatal(err)
+				}
+				legacy = append(append(append([]byte(nil), outer[:4]...), legacy...), statsRaw...)
+			}
+			gateway, err := roomnet.NewGateway(node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway.SetConnectionHandler(func(raw *roomnet.RawPeer) error {
+				peer := roomnet.Wrap(raw)
+				peer.SetQueryHandler(func(query *roomnet.Query) error {
+					switch query.Data.(type) {
+					case community.GetCapabilities, *community.GetCapabilities:
+						return query.Answer(roomnet.LocalCapabilities())
+					}
+					id, err := community.OverlayID(genesis.RoomKey)
+					if err != nil {
+						return err
+					}
+					if selected, err := query.SelectOverlay(id); err != nil || !selected {
+						return err
+					}
+					switch query.Data.(type) {
+					case community.GetRoomGenesis:
+						return query.Answer(genesis)
+					case community.GetEvents:
+						return query.Answer(community.EventList{})
+					case community.GetRoomState:
+						return query.Answer(tl.Raw(legacy))
+					default:
+						return roomnet.ErrNoAnswer
+					}
+				})
+				return nil
+			})
+			listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() { _ = gateway.Serve(listener); close(done) }()
+			defer func() { gateway.Close(); listener.Close(); <-done }()
+			instance, err := client.Open(ctx, client.Config{StateDir: t.TempDir(), DirectAddress: listener.LocalAddr().String(), DirectPublic: genesis.NodeKey})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer instance.Close()
+			roomText, err := community.RoomKeyText(genesis.RoomKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			params, err := json.Marshal(map[string]string{"reference": roomText})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, rpcErr := (&Server{Client: instance}).dispatch(ctx, "room.join", params)
+			if result != nil || rpcErr == nil || rpcErr.Code != -32034 || rpcErr.Data["code"] != "PROTOCOL_ERROR" {
+				t.Fatalf("result=%#v error=%#v", result, rpcErr)
+			}
+			database, err := store.Open(ctx, filepath.Join(t.TempDir(), "replica.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer database.Close()
+			if err := database.InitializeReplica(ctx, genesis); err != nil {
+				t.Fatal(err)
+			}
+			_, err = replica.Sync(ctx, replica.Config{RoomID: genesis.RoomKey, NodeKey: rpcTestKey(t),
+				DirectAddress: listener.LocalAddr().String(), DirectPublic: genesis.NodeKey}, database)
+			if !errors.Is(err, roomnet.ErrMalformedAnswer) {
+				t.Fatalf("replica accepted V2 state: %v", err)
+			}
+			if err := database.ReplicaReady(ctx); err == nil {
+				t.Fatal("replica with V2 peer state became ready")
+			}
+		})
+	}
+}
+
+func TestRoomBanRPCStateEventsAndReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	room, nodeKey, target := rpcTestKey(t), rpcTestKey(t), rpcTestKey(t)
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.LocalAddr().String()
+	listener.Close()
+	dir := t.TempDir()
+	cfg := client.Config{StateDir: dir, DirectAddress: address, DirectPublic: nodeKey.Public().(ed25519.PublicKey)}
+	instance, err := client.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if instance != nil {
+			instance.Close()
+		}
+	}()
+	admin, err := client.ParseKeyText(instance.Identity().Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := community.NewGenesis(room, nodeKey, time.Now(), "RPC Bans", "", true, [][]byte{admin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(ctx, filepath.Join(t.TempDir(), "room.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.Initialize(ctx, genesis, room); err != nil {
+		t.Fatal(err)
+	}
+	runtime, err := node.New(node.Config{Key: nodeKey, Listen: address, Socket: filepath.Join(t.TempDir(), "node.sock"), Genesis: &genesis, Store: database, RoomKey: room, NodeRole: community.NodeRoleSequencer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+	states, events := make(chan map[string]any, 16), make(chan map[string]any, 16)
+	drain := func(c *client.Client) {
+		go func() {
+			for notification := range c.Notifications() {
+				value, ok := notification.Params.(map[string]any)
+				if !ok {
+					continue
+				}
+				var output chan map[string]any
+				switch notification.Method {
+				case "room.state":
+					output = states
+				case "room.event":
+					output = events
+				default:
+					continue
+				}
+				select {
+				case output <- value:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+	}
+	drain(instance)
+	roomText, err := community.RoomKeyText(genesis.RoomKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetText, err := community.RoomKeyText(target.Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Client: instance}
+	call := func(method string, params map[string]string) (any, *rpcError) {
+		t.Helper()
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return server.dispatch(ctx, method, raw)
+	}
+	joined, rpcErr := call("room.join", map[string]string{"reference": roomText})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if banned := joined.(client.JoinResult).State["banned"].([]string); banned == nil || len(banned) != 0 {
+		t.Fatalf("initial banned=%#v", banned)
+	}
+	result, rpcErr := call("room.ban", map[string]string{"room": roomText, "identity_key": targetText})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if event := result.(map[string]any); event["kind"] != "ban" || event["subject_key"] != targetText || event["seqno"] != "1" {
+		t.Fatalf("ban event=%#v", event)
+	}
+	checkState := func(want int) {
+		t.Helper()
+		value, rpcErr := call("room.getState", map[string]string{"room": roomText})
+		if rpcErr != nil {
+			t.Fatal(rpcErr)
+		}
+		banned := value.(map[string]any)["banned"].([]string)
+		if len(banned) != want || (want == 1 && banned[0] != targetText) {
+			t.Fatalf("banned=%#v want count %d", banned, want)
+		}
+	}
+	checkState(1)
+	for {
+		select {
+		case state := <-states:
+			if state["revision_seqno"] != "1" {
+				continue
+			}
+			banned := state["banned"].([]string)
+			if len(banned) != 1 || banned[0] != targetText {
+				t.Fatalf("room.state=%#v", state)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		break
+	}
+	select {
+	case event := <-events:
+		if event["kind"] != "ban" || event["subject_key"] != targetText {
+			t.Fatalf("room.event=%#v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for _, test := range []struct{ subject, code string }{
+		{instance.Identity().Key, "PERMISSION_DENIED"},
+		{roomText, "ROLE_CONFLICT"},
+		{targetText, "ROLE_CONFLICT"},
+	} {
+		_, rpcErr := call("room.ban", map[string]string{"room": roomText, "identity_key": test.subject})
+		if rpcErr == nil || rpcErr.Data["code"] != test.code {
+			t.Fatalf("ban %s: %#v", test.code, rpcErr)
+		}
+	}
+	if err := instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+	instance = nil
+	instance, err = client.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(instance)
+	server.Client = instance
+	joined, rpcErr = call("room.join", map[string]string{"reference": roomText})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if banned := joined.(client.JoinResult).State["banned"].([]string); len(banned) != 1 || banned[0] != targetText {
+		t.Fatalf("rejoined banned=%#v", banned)
+	}
+	checkState(1)
+	result, rpcErr = call("room.unban", map[string]string{"room": roomText, "identity_key": targetText})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	if event := result.(map[string]any); event["kind"] != "unban" || event["subject_key"] != targetText {
+		t.Fatalf("unban event=%#v", event)
+	}
+	checkState(0)
+	value, rpcErr := call("room.getTimeline", map[string]string{"room": roomText})
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	items := value.(map[string]any)["items"].([]map[string]any)
+	if len(items) != 2 || items[0]["kind"] != "ban" || items[1]["kind"] != "unban" {
+		t.Fatalf("timeline=%#v", items)
+	}
+	_, rpcErr = call("room.unban", map[string]string{"room": roomText, "identity_key": targetText})
+	if rpcErr == nil || rpcErr.Data["code"] != "ROLE_CONFLICT" {
+		t.Fatalf("unban absent=%#v", rpcErr)
+	}
+}
+
+func TestBanRejectionCodesReachClientAPI(t *testing.T) {
+	for _, test := range []struct {
+		wire    int32
+		code    string
+		numeric int
+	}{
+		{6, "PERMISSION_DENIED", -32016}, {8, "ROLE_CONFLICT", -32018}, {9, "LIMIT_EXCEEDED", -32019},
+	} {
+		got := classify(&client.RejectedError{Code: test.wire, Message: "rejected"})
+		if got.Code != test.numeric || got.Data["code"] != test.code {
+			t.Fatalf("wire %d=%#v", test.wire, got)
+		}
+	}
+}
+
+func TestV050WireAndWrapperErrorMapping(t *testing.T) {
+	for _, test := range []struct {
+		wire   int32
+		symbol string
+	}{{16, "LIMIT_EXCEEDED"}, {17, "LIMIT_EXCEEDED"}, {18, "PERMISSION_DENIED"}, {19, "ROOM_UNAVAILABLE"}} {
+		got := classify(&client.RejectedError{Code: test.wire, Message: "wire rejected"})
+		if got.Code != -32010-int(test.wire) || got.Data["code"] != test.symbol {
+			t.Fatalf("code %d: %+v", test.wire, got)
+		}
+	}
+	for _, code := range []int32{1, 19} {
+		got := classify(&roomnet.OverlayRejection{OverlayRejectedV1: community.OverlayRejectedV1{Code: code, Message: "wrapper rejected"}})
+		if got.Code != -32010-int(code) {
+			t.Fatalf("wrapper code %d: %+v", code, got)
+		}
+	}
+	for _, err := range []error{&client.RejectedError{Code: 20, Message: "future code"}, fmt.Errorf("%w: %w", roomnet.ErrMalformedAnswer, &roomnet.OverlayRejection{OverlayRejectedV1: community.OverlayRejectedV1{Code: 2}})} {
+		if got := classify(err); got.Code != -32034 || got.Data["code"] != "PROTOCOL_ERROR" {
+			t.Fatalf("invalid rejection: %+v", got)
+		}
 	}
 }

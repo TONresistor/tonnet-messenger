@@ -15,13 +15,13 @@ import (
 	"sync"
 	"time"
 
-	tonoverlay "github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/tl"
 
 	"github.com/TONresistor/tonnet-messenger/internal/broadcast"
 	"github.com/TONresistor/tonnet-messenger/internal/community"
-	"github.com/TONresistor/tonnet-messenger/internal/dm"
+	"github.com/TONresistor/tonnet-messenger/internal/payments"
 	"github.com/TONresistor/tonnet-messenger/internal/replica"
+	"github.com/TONresistor/tonnet-messenger/internal/roomnet"
 	"github.com/TONresistor/tonnet-messenger/internal/tondns"
 )
 
@@ -33,6 +33,7 @@ const (
 )
 
 var (
+	ErrProtocol             = errors.New("protocol error")
 	ErrSequencerUnavailable = errors.New("sequencer unavailable")
 	ErrSequencerClockSkew   = errors.New("sequencer clock skew")
 	errRoomSessionChanged   = errors.New("room session changed")
@@ -40,6 +41,7 @@ var (
 )
 
 type Config struct {
+	TPNConfig     string
 	StateDir      string
 	ConfigURL     string
 	DirectAddress string
@@ -74,7 +76,11 @@ type Client struct {
 	directPublic  ed25519.PublicKey
 	keyPath       string
 	key           ed25519.PrivateKey
+	connector     *replica.Connector
+	relays        *relayPool
+	dmRuntime     *dmRuntime
 	store         *clientStore
+	tpn           dmPayer
 	lock          *stateLock
 
 	mu            sync.RWMutex
@@ -129,11 +135,12 @@ type canonicalEvent struct {
 }
 
 type roomIdentitySnapshot struct {
-	key     ed25519.PrivateKey
-	name    string
-	domain  string
-	session *replica.Session
-	epoch   uint64
+	connector *replica.Connector
+	key       ed25519.PrivateKey
+	name      string
+	domain    string
+	session   *replica.Session
+	epoch     uint64
 }
 
 func Open(ctx context.Context, cfg Config) (*Client, error) {
@@ -191,11 +198,26 @@ func Open(ctx context.Context, cfg Config) (*Client, error) {
 		return nil, err
 	}
 	clientCtx, cancel := context.WithCancel(ctx)
+	connector, err := replica.NewConnector(clientCtx, key)
+	if err != nil {
+		cancel()
+		store.Close()
+		releaseStateLock(lock)
+		return nil, err
+	}
 	c := &Client{
 		ctx: clientCtx, cancel: cancel, stateDir: cfg.StateDir, configURL: cfg.ConfigURL,
 		directAddress: cfg.DirectAddress, directPublic: append(ed25519.PublicKey(nil), cfg.DirectPublic...),
-		keyPath: keyPath, key: key, store: store, lock: lock, rooms: map[string]*roomHandle{},
+		keyPath: keyPath, key: key, connector: connector, store: store, lock: lock, rooms: map[string]*roomHandle{},
 		name: name, domain: domain, profiles: map[string]string{}, events: make(chan Notification, 256), identityEpoch: 1,
+	}
+	c.relays = newRelayPool(clientCtx, connector)
+	if cfg.TPNConfig != "" {
+		c.tpn, err = payments.OpenRuntime(clientCtx, cfg.TPNConfig, true)
+		if err != nil {
+			c.Close()
+			return nil, err
+		}
 	}
 	return c, nil
 }
@@ -208,6 +230,12 @@ func (c *Client) Start() error {
 	if err := c.notify(c.ctx, "client.ready", map[string]any{"identity": c.Identity()}); err != nil {
 		return err
 	}
+	c.identityOps.Lock()
+	_, dmErr := c.ensureDM()
+	c.identityOps.Unlock()
+	if dmErr != nil {
+		return dmErr
+	}
 	for _, record := range records {
 		c.startRoom(record, nil)
 	}
@@ -215,6 +243,7 @@ func (c *Client) Start() error {
 }
 
 func (c *Client) Close() error {
+	c.cancel()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -233,7 +262,20 @@ func (c *Client) Close() error {
 		room.closeSession()
 	}
 	c.rooms = map[string]*roomHandle{}
+	connector := c.connector
+	relays := c.relays
+	directs := c.dmRuntime
+	c.dmRuntime = nil
 	c.mu.Unlock()
+	if directs != nil {
+		directs.stop()
+	}
+	if relays != nil {
+		relays.Close()
+	}
+	if connector != nil {
+		connector.Close()
+	}
 	c.identityOps.Unlock()
 	c.notifyMu.Lock()
 	c.notifyClosed = true
@@ -245,6 +287,9 @@ func (c *Client) Close() error {
 	close(c.events)
 	c.submissionMu.Lock()
 	defer c.submissionMu.Unlock()
+	if c.tpn != nil {
+		c.tpn.Close()
+	}
 	err := c.store.Close()
 	releaseStateLock(c.lock)
 	return err
@@ -352,6 +397,21 @@ func (c *Client) ResetIdentity(ctx context.Context, expected string) (Identity, 
 	}
 	c.identityOps.Lock()
 	defer c.identityOps.Unlock()
+	c.mu.RLock()
+	previousDM := c.dmRuntime
+	c.mu.RUnlock()
+	if previousDM != nil {
+		previousDM.cancel()
+		defer func() {
+			previousDM.stop()
+			c.mu.Lock()
+			if c.dmRuntime == previousDM {
+				c.dmRuntime = nil
+			}
+			c.mu.Unlock()
+			c.ensureDM()
+		}()
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -362,12 +422,24 @@ func (c *Client) ResetIdentity(ctx context.Context, expected string) (Identity, 
 		c.mu.Unlock()
 		return Identity{}, fmt.Errorf("expected identity does not match current identity")
 	}
+	c.dmRuntime = nil
 	key, stagedPath, err := stageIdentity(c.keyPath)
 	if err != nil {
 		c.mu.Unlock()
 		return Identity{}, err
 	}
 	defer os.Remove(stagedPath)
+	nextConnector, err := replica.NewConnector(c.ctx, key)
+	if err != nil {
+		c.mu.Unlock()
+		return Identity{}, err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			nextConnector.Close()
+		}
+	}()
 	previousDomain := c.domain
 	if err := c.store.setMeta(ctx, "author_domain", ""); err != nil {
 		c.mu.Unlock()
@@ -384,12 +456,23 @@ func (c *Client) ResetIdentity(ctx context.Context, expected string) (Identity, 
 		c.mu.Unlock()
 		return Identity{}, err
 	}
+	previousConnector := c.connector
+	previousRelays := c.relays
+	c.connector = nextConnector
+	c.relays = newRelayPool(c.ctx, nextConnector)
+	installed = true
 	c.key = key
 	c.domain = ""
 	c.identityEpoch++
 	c.receivedDMs = directReplayCache{}
 	identity := Identity{Key: keyText(key.Public().(ed25519.PublicKey)), Name: c.name}
 	c.mu.Unlock()
+	if previousRelays != nil {
+		previousRelays.Close()
+	}
+	if previousConnector != nil {
+		previousConnector.Close()
+	}
 	if err := c.notify(c.ctx, "identity.changed", identity); err != nil {
 		return identity, err
 	}
@@ -516,66 +599,6 @@ func (c *Client) SubmitMutation(ctx context.Context, roomText string, body any) 
 	return c.submit(ctx, roomText, body)
 }
 
-func (c *Client) SendDM(ctx context.Context, roomText, recipient, text string) (map[string]any, error) {
-	handle, err := c.connectedRoom(roomText)
-	if err != nil {
-		return nil, err
-	}
-	to, err := c.resolveIdentity(ctx, recipient)
-	if err != nil {
-		return nil, err
-	}
-	c.identityOps.Lock()
-	defer c.identityOps.Unlock()
-	snapshot, err := c.snapshotRoomIdentity(handle)
-	if err != nil {
-		return nil, err
-	}
-	key, name := snapshot.key, snapshot.name
-	from := key.Public().(ed25519.PublicKey)
-	if bytes.Equal(from, to) {
-		return nil, fmt.Errorf("cannot send a direct message to this identity")
-	}
-	if err := community.ValidateDMPlaintext(text); err != nil {
-		return nil, err
-	}
-	session := snapshot.session
-	box, err := dm.SealForRoom(handle.key, key, ed25519.PublicKey(to), []byte(text))
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().Unix()
-	direct, err := community.SignDirectMessage(key, community.DirectMessage{
-		RoomID: handle.key, ToKey: to, AuthorName: name, Timestamp: now, Ciphertext: box,
-	})
-	if err != nil {
-		return nil, err
-	}
-	raw, err := community.Encode(direct)
-	if err != nil {
-		return nil, err
-	}
-	wrapper, err := broadcast.Sign(key, tonoverlay.CertificateEmpty{}, raw, now)
-	if err != nil {
-		return nil, err
-	}
-	sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = session.Peer.SendMessage(sendCtx, wrapper)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-	id, _ := community.HashBoxed(direct)
-	view := map[string]any{"room": keyText(handle.key), "id": keyText(id), "peer_key": keyText(to), "text": text, "timestamp": now, "direction": "sent", "author_name": name}
-	if community.IsDomainName(strings.ToLower(strings.TrimSpace(recipient))) {
-		view["domain"] = strings.ToLower(strings.TrimSpace(recipient))
-	}
-	if err := c.notify(c.ctx, "dm.message", view); err != nil {
-		return nil, err
-	}
-	return view, nil
-}
-
 func (c *Client) submit(ctx context.Context, roomText string, body any) (map[string]any, error) {
 	c.submissionMu.RLock()
 	defer c.submissionMu.RUnlock()
@@ -640,7 +663,8 @@ func (c *Client) snapshotRoomIdentity(handle *roomHandle) (roomIdentitySnapshot,
 		return roomIdentitySnapshot{}, fmt.Errorf("room is not connected")
 	}
 	return roomIdentitySnapshot{
-		key: append(ed25519.PrivateKey(nil), c.key...), name: c.name, domain: c.domain,
+		connector: c.connector,
+		key:       append(ed25519.PrivateKey(nil), c.key...), name: c.name, domain: c.domain,
 		session: handle.session, epoch: c.identityEpoch,
 	}, nil
 }
@@ -648,6 +672,9 @@ func (c *Client) snapshotRoomIdentity(handle *roomHandle) (roomIdentitySnapshot,
 func (r *roomHandle) sequencerTimestamp(ctx context.Context, snapshot roomIdentitySnapshot) (int64, error) {
 	r.clockMu.Lock()
 	defer r.clockMu.Unlock()
+	if err := r.clockSessionActive(ctx, snapshot); err != nil {
+		return 0, err
+	}
 
 	now := time.Now()
 	if r.clockSession == snapshot.session && r.clockEpoch == snapshot.epoch && !r.clockCalibrated.IsZero() {
@@ -656,9 +683,9 @@ func (r *roomHandle) sequencerTimestamp(ctx context.Context, snapshot roomIdenti
 			return r.clockRemote + int64(age/time.Second), nil
 		}
 	}
-	if !r.isCurrentSession(snapshot.session, snapshot.epoch) {
-		return 0, errRoomSessionChanged
-	}
+	// The optional direct path cannot indefinitely hold up replica forwarding.
+	calibrationCtx, calibrationCancel := context.WithTimeout(ctx, timeQueryTimeout)
+	defer calibrationCancel()
 
 	authority := snapshot.session
 	if !bytes.Equal(authority.Peer.GetPubKey(), authority.Genesis.NodeKey) {
@@ -670,14 +697,11 @@ func (r *roomHandle) sequencerTimestamp(ctx context.Context, snapshot roomIdenti
 		if dial == nil {
 			dial = replica.DialSequencer
 		}
-		authority, err = dial(ctx, replica.Config{
-			ConfigURL: r.client.configURL, RoomID: r.key, NodeKey: snapshot.key, BootstrapADNL: sequencerID,
+		authority, err = dial(calibrationCtx, replica.Config{
+			Connector: snapshot.connector, ConfigURL: r.client.configURL, RoomID: r.key, NodeKey: snapshot.key, BootstrapADNL: sequencerID,
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return 0, ctx.Err()
-			}
-			return 0, fmt.Errorf("%w: %v", ErrSequencerUnavailable, err)
+			return r.replicaTimestamp(ctx, snapshot, err)
 		}
 		defer authority.Close()
 		expectedGenesis, err := snapshot.session.Genesis.Hash()
@@ -696,14 +720,9 @@ func (r *roomHandle) sequencerTimestamp(ctx context.Context, snapshot roomIdenti
 
 	started := time.Now()
 	var remoteTime broadcast.Time
-	queryCtx, cancel := context.WithTimeout(ctx, timeQueryTimeout)
-	err := authority.Peer.Query(queryCtx, broadcast.GetTime{}, &remoteTime)
-	cancel()
+	err := authority.Peer.Query(calibrationCtx, broadcast.GetTime{}, &remoteTime)
 	if err != nil {
-		if ctx.Err() != nil {
-			return 0, ctx.Err()
-		}
-		return 0, fmt.Errorf("%w: time query failed: %v", ErrSequencerUnavailable, err)
+		return r.replicaTimestamp(ctx, snapshot, err)
 	}
 	midpoint := started.Add(time.Since(started) / 2)
 	offset := int64(remoteTime.Now) - midpoint.Unix()
@@ -711,14 +730,51 @@ func (r *roomHandle) sequencerTimestamp(ctx context.Context, snapshot roomIdenti
 	if offset < -maxSkew || offset > maxSkew {
 		return 0, ErrSequencerClockSkew
 	}
-	if !r.isCurrentSession(snapshot.session, snapshot.epoch) {
-		return 0, errRoomSessionChanged
+	if err := r.clockSessionActive(ctx, snapshot); err != nil {
+		return 0, err
 	}
 	r.clockSession = snapshot.session
 	r.clockEpoch = snapshot.epoch
 	r.clockRemote = int64(remoteTime.Now)
 	r.clockCalibrated = midpoint
 	return r.clockRemote + int64(time.Since(midpoint)/time.Second), nil
+}
+
+func (r *roomHandle) clockSessionActive(ctx context.Context, snapshot roomIdentitySnapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !r.isCurrentSession(snapshot.session, snapshot.epoch) {
+		return errRoomSessionChanged
+	}
+	select {
+	case <-snapshot.session.Done:
+		return errRoomSessionChanged
+	default:
+		return nil
+	}
+}
+
+// Local fallback is a proposal timestamp, never a successful calibration. The
+// sequencer still applies its clock-skew check when the replica forwards it.
+func (r *roomHandle) replicaTimestamp(ctx context.Context, snapshot roomIdentitySnapshot, unavailable error) (int64, error) {
+	if err := r.clockSessionActive(ctx, snapshot); err != nil {
+		return 0, err
+	}
+	if !errors.Is(unavailable, roomnet.ErrMalformedAnswer) {
+		r.mu.RLock()
+		verifiedReplica := r.state.Stats.NodeRole == community.NodeRoleRelay && r.state.Stats.Ready && r.projection != nil &&
+			bytes.Equal(r.state.State.RoomID, r.key) && r.state.State.Verify() == nil &&
+			!bytes.Equal(snapshot.session.Peer.GetPubKey(), snapshot.session.Genesis.NodeKey)
+		r.mu.RUnlock()
+		if verifiedReplica {
+			if err := r.clockSessionActive(ctx, snapshot); err != nil {
+				return 0, err
+			}
+			return time.Now().Unix(), nil
+		}
+	}
+	return 0, fmt.Errorf("%w: %w", ErrSequencerUnavailable, unavailable)
 }
 
 func (r *roomHandle) invalidateSequencerClock(session *replica.Session) {
@@ -845,9 +901,10 @@ func (r *roomHandle) connect(ctx context.Context) error {
 	r.client.mu.RLock()
 	identity := append(ed25519.PrivateKey(nil), r.client.key...)
 	identityEpoch := r.client.identityEpoch
+	connector := r.client.connector
 	r.client.mu.RUnlock()
 	session, err := replica.DialRoom(ctx, replica.Config{
-		ConfigURL: r.client.configURL, RoomID: r.key, NodeKey: identity, BootstrapADNL: r.boot,
+		Connector: connector, ConfigURL: r.client.configURL, RoomID: r.key, NodeKey: identity, BootstrapADNL: r.boot,
 		DirectAddress: r.client.directAddress, DirectPublic: r.client.directPublic,
 	})
 	if err != nil {
@@ -859,7 +916,7 @@ func (r *roomHandle) connect(ctx context.Context) error {
 		session.Close()
 		return err
 	}
-	session.Peer.SetMessageHandler(func(message any) error {
+	session.SetMessageHandler(func(message any) error {
 		r.ingestSerializable(session, identityEpoch, message)
 		return nil
 	})
@@ -936,7 +993,7 @@ func (r *roomHandle) syncSessionLocked(ctx context.Context, session *replica.Ses
 	for {
 		var page community.EventList
 		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := session.Peer.Query(queryCtx, community.GetEvents{AfterSeqno: record.HeadSeqno, Limit: community.MaxPageLimit}, &page)
+		err := session.Peer.QueryRoom(queryCtx, r.key, community.GetEvents{AfterSeqno: record.HeadSeqno, Limit: community.MaxPageLimit}, &page)
 		cancel()
 		if err != nil {
 			return err
@@ -978,9 +1035,12 @@ func (r *roomHandle) syncSessionLocked(ctx context.Context, session *replica.Ses
 	}
 	var state community.RoomStateResult
 	stateCtx, stateCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = session.Peer.Query(stateCtx, community.GetRoomState{}, &state)
+	err = session.Peer.QueryRoom(stateCtx, r.key, community.GetRoomState{}, &state)
 	stateCancel()
 	if err != nil {
+		if errors.Is(err, roomnet.ErrMalformedAnswer) {
+			return fmt.Errorf("%w: room state: %w", ErrProtocol, err)
+		}
 		return err
 	}
 	if !r.isCurrentSession(session, epoch) {
@@ -1029,42 +1089,7 @@ func (r *roomHandle) ingestSerializable(session *replica.Session, epoch uint64, 
 		_ = r.enqueueCanonical(session, epoch, event, nil)
 		return
 	}
-	direct, err := community.DecodeDirectMessage(wrapper.Data)
-	if err != nil || !bytes.Equal(source, direct.FromKey) || direct.Verify(r.key, time.Now()) != nil {
-		return
-	}
-	r.client.mu.RLock()
-	identity := append(ed25519.PrivateKey(nil), r.client.key...)
-	r.client.mu.RUnlock()
-	if !bytes.Equal(direct.ToKey, identity.Public().(ed25519.PublicKey)) {
-		return
-	}
-	plain, err := dm.OpenForRoom(r.key, identity, ed25519.PublicKey(direct.FromKey), direct.Ciphertext)
-	if err != nil {
-		return
-	}
-	if community.ValidateDMPlaintext(string(plain)) != nil {
-		return
-	}
-	if !r.isCurrentSession(session, epoch) {
-		return
-	}
-	id, err := community.HashBoxed(direct)
-	if err != nil {
-		return
-	}
-	view := map[string]any{
-		"room": keyText(r.key), "id": keyText(id), "peer_key": keyText(direct.FromKey),
-		"text": string(plain), "timestamp": direct.Timestamp, "direction": "received", "author_name": direct.AuthorName,
-	}
-	r.client.mu.RLock()
-	domain := r.client.profiles[keyText(direct.FromKey)]
-	r.client.mu.RUnlock()
-	if domain != "" {
-		view["domain"] = domain
-	}
-	expires := time.Unix(direct.Timestamp, 0).Add(community.MutationClockSkew)
-	_ = r.notifyDirectForSession(r.ctx, session, epoch, [32]byte(id), expires, view)
+	// V3 DMs arrive only through the independent inbox runtime.
 }
 
 func (r *roomHandle) enqueueCanonical(session *replica.Session, epoch uint64, event community.CommittedEvent, result chan error) error {
@@ -1118,7 +1143,7 @@ func (r *roomHandle) ingestLoop(ctx context.Context) {
 			if err != nil {
 				r.closeSessionIf(item.session)
 			}
-			if durable {
+			if durable && !errors.Is(err, ErrProtocol) {
 				completeCanonical(item, nil)
 			} else {
 				completeCanonical(item, err)
@@ -1241,9 +1266,12 @@ func (r *roomHandle) refreshStateLocked(ctx context.Context, session *replica.Se
 	}
 	var state community.RoomStateResult
 	queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	err := session.Peer.Query(queryCtx, community.GetRoomState{}, &state)
+	err := session.Peer.QueryRoom(queryCtx, r.key, community.GetRoomState{}, &state)
 	cancel()
 	if err != nil {
+		if errors.Is(err, roomnet.ErrMalformedAnswer) {
+			err = fmt.Errorf("%w: room state: %w", ErrProtocol, err)
+		}
 		return community.RoomStateResult{}, err
 	}
 	if !r.isCurrentSession(session, epoch) {
@@ -1413,7 +1441,7 @@ func ParseKeyText(value string) ([]byte, error) {
 	return community.ParseRoomKeyText(strings.TrimSpace(value))
 }
 
-func stateView(state community.RoomState, latestSeqno int64) map[string]any {
+func stateView(state community.RoomStateV3, latestSeqno int64) map[string]any {
 	admins := make([]string, len(state.Admins))
 	for i, key := range state.Admins {
 		admins[i] = keyText(key)
@@ -1421,6 +1449,10 @@ func stateView(state community.RoomState, latestSeqno int64) map[string]any {
 	moderators := make([]string, len(state.Moderators))
 	for i, key := range state.Moderators {
 		moderators[i] = keyText(key)
+	}
+	banned := make([]string, len(state.Banned))
+	for i, key := range state.Banned {
+		banned[i] = keyText(key)
 	}
 	pins := make([]string, len(state.PinnedMessages))
 	for i, id := range state.PinnedMessages {
@@ -1432,7 +1464,7 @@ func stateView(state community.RoomState, latestSeqno int64) map[string]any {
 	}
 	return map[string]any{
 		"room": keyText(state.RoomID), "name": state.Name, "description": state.Description,
-		"write_policy": policy, "admins": admins, "moderators": moderators, "pinned_messages": pins,
+		"write_policy": policy, "admins": admins, "moderators": moderators, "pinned_messages": pins, "banned": banned,
 		"revision_seqno": fmt.Sprintf("%d", state.RevisionSeqno), "latest_seqno": fmt.Sprintf("%d", latestSeqno),
 	}
 }
@@ -1495,6 +1527,14 @@ func eventView(event community.CommittedEvent) (map[string]any, error) {
 
 func roleBody(body any) ([]byte, string) {
 	switch value := body.(type) {
+	case community.EventBanV1:
+		return value.SubjectKey, "ban"
+	case *community.EventBanV1:
+		return value.SubjectKey, "ban"
+	case community.EventUnbanV1:
+		return value.SubjectKey, "unban"
+	case *community.EventUnbanV1:
+		return value.SubjectKey, "unban"
 	case community.EventAdminGrant:
 		return value.SubjectKey, "admin-grant"
 	case *community.EventAdminGrant:

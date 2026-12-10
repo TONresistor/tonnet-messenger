@@ -33,7 +33,7 @@ func newRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "tonnet-messenger-server",
 		Short: "Tonnet Messenger - persistent communities over TON overlays",
-		Long: "tonnet-messenger-server creates and serves one operator-owned persistent community per process.\n" +
+		Long: "tonnet-messenger-server serves selected rooms, room replicas and an optional DM relay under one identity and database.\n" +
 			"Only this operator CLI creates room authority state.",
 		SilenceUsage:  true,
 		SilenceErrors: true,

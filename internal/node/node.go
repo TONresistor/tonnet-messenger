@@ -17,13 +17,13 @@ import (
 
 	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/address"
-	"github.com/xssnick/tonutils-go/adnl/quic"
 	"golang.org/x/net/ipv4"
 
 	"github.com/TONresistor/tonnet-messenger/internal/community"
 	"github.com/TONresistor/tonnet-messenger/internal/control"
 	"github.com/TONresistor/tonnet-messenger/internal/dht"
 	ov "github.com/TONresistor/tonnet-messenger/internal/overlay"
+	"github.com/TONresistor/tonnet-messenger/internal/payments"
 	"github.com/TONresistor/tonnet-messenger/internal/roomnet"
 	"github.com/TONresistor/tonnet-messenger/internal/store"
 	"github.com/TONresistor/tonnet-messenger/internal/tondns"
@@ -39,7 +39,15 @@ const replicaReconcileEach = 30 * time.Second
 
 type IdentityResolver func(context.Context, string) ([]byte, error)
 
+type RoomConfig struct {
+	Genesis  *community.Genesis
+	RoomKey  ed25519.PrivateKey
+	NodeRole int32
+}
+
 type Config struct {
+	DM              *DMConfig
+	Rooms           []RoomConfig
 	Key             ed25519.PrivateKey
 	Listen          string
 	Advertise       string
@@ -70,33 +78,42 @@ type stats struct {
 type Node struct {
 	cfg             Config
 	gw              *adnl.Gateway
-	qgw             *quic.Gateway
+	qgw             *roomnet.Gateway
 	quicPacket      net.PacketConn
 	quicErr         chan error
 	peers           *peerTable
-	dedup           *ov.Dedup
 	penalties       *penaltyBox
 	sources         *sourceLimits
 	queries         *tokenBucket
 	messages        *tokenBucket
 	stats           stats
-	pub             atomic.Pointer[dht.Publisher]
 	dialSem         chan struct{}
 	myID            string
 	started         time.Time
-	genesis         community.Genesis
-	store           *store.Store
-	roomKey         ed25519.PrivateKey
-	nodeRole        int32
-	replicaMu       sync.Mutex
-	domainMu        sync.Mutex
-	domainCache     map[string]identityDomainCache
+	rooms           []*roomContext
+	byOverlay       map[string]*roomContext
+	byRoom          map[string]*roomContext
+	room            *roomContext
+	database        *store.Store
+	nodeDialsMu     sync.Mutex
+	nodeDials       map[string]*nodeDialLock
 	resolveIdentity IdentityResolver
-}
+	ctx             context.Context
+	cancel          context.CancelFunc
+	runMu           sync.Mutex
+	runCancel       context.CancelFunc
+	runDone         chan struct{}
+	closed          bool
+	closeOnce       sync.Once
+	closeErr        error
+	newPublishers   func(context.Context) ([]roomPublisher, map[string]roomPublisher, func(), error)
 
-type identityDomainCache struct {
-	key     []byte
-	expires time.Time
+	resolveRoomAlias func(context.Context, string) ([]byte, error)
+	catalog          *roomCatalog
+	relays           *relayDirectory
+	holders          *inboxHolders
+	inbox            *inboxService
+	payments         *payments.Relay
 }
 
 type readyPacketConn struct {
@@ -124,36 +141,28 @@ func (c *readyPacketConn) ReadBatch(messages []ipv4.Message, flags int) (int, er
 }
 
 func New(cfg Config) (*Node, error) {
-	if cfg.Genesis == nil || cfg.Store == nil {
-		return nil, fmt.Errorf("persistent room genesis and store are required")
+	if len(cfg.Key) != ed25519.PrivateKeySize || cfg.Store == nil {
+		return nil, errors.New("node identity and shared store are required")
 	}
-	if err := cfg.Genesis.Verify(time.Now()); err != nil {
-		return nil, fmt.Errorf("invalid room genesis: %w", err)
+	if cfg.DM != nil {
+		dmConfig := *cfg.DM
+		if err := dmConfig.validate(); err != nil {
+			return nil, err
+		}
+		offer := *dmConfig.Limits.Offer
+		dmConfig.Limits.Offer = &offer
+		cfg.DM = &dmConfig
 	}
-	overlayID, err := community.OverlayID(cfg.Genesis.RoomKey)
+	rooms, err := configuredRooms(context.Background(), cfg)
 	if err != nil {
 		return nil, err
 	}
-	cfg.OverlayID = overlayID
-	if cfg.NodeRole == 0 {
-		cfg.NodeRole = community.NodeRoleSequencer
-	}
-	if cfg.NodeRole != community.NodeRoleSequencer && cfg.NodeRole != community.NodeRoleRelay {
-		return nil, fmt.Errorf("invalid node role %d", cfg.NodeRole)
-	}
-	if cfg.NodeRole == community.NodeRoleSequencer {
-		if cfg.Socket == "" {
-			return nil, fmt.Errorf("sequencer requires a control socket")
-		}
-		if len(cfg.RoomKey) != ed25519.PrivateKeySize || !bytes.Equal(cfg.RoomKey.Public().(ed25519.PublicKey), cfg.Genesis.RoomKey) {
-			return nil, fmt.Errorf("sequencer room key does not match genesis")
-		}
-		if !bytes.Equal(cfg.Key.Public().(ed25519.PublicKey), cfg.Genesis.NodeKey) {
-			return nil, fmt.Errorf("sequencer node key does not match genesis")
-		}
-	} else if len(cfg.RoomKey) != 0 {
-		return nil, fmt.Errorf("relay must not receive room authority key")
-	}
+	// Transport configuration is shared; each context owns its room authority.
+	database := cfg.Store
+	cfg.Key = bytes.Clone(cfg.Key)
+	cfg.Genesis, cfg.Store, cfg.RoomKey, cfg.OverlayID = nil, nil, nil, nil
+	cfg.NodeRole = 0
+	cfg.Rooms = nil
 	if cfg.MaxLeaves == 0 {
 		cfg.MaxLeaves = DefaultMaxLeaves
 	}
@@ -170,24 +179,45 @@ func New(cfg Config) (*Node, error) {
 		return nil, fmt.Errorf("create TON QUIC gateway: %w", err)
 	}
 	n := &Node{
-		cfg:         cfg,
-		gw:          gw,
-		qgw:         qgw,
-		quicErr:     make(chan error, 1),
-		peers:       newPeerTable(cfg.MaxLeaves),
-		dedup:       ov.NewDedup(deliveredCap),
-		penalties:   newPenaltyBox(),
-		sources:     newSourceLimits(),
-		queries:     newTokenBucket(globalQueryBurst, globalQueryRefill),
-		messages:    newTokenBucket(globalMessageBurst, globalMessageRefill),
-		domainCache: make(map[string]identityDomainCache),
-		dialSem:     make(chan struct{}, maxConcurrentDials),
-		myID:        hex.EncodeToString(qgw.ID()),
-		started:     time.Now(),
-		genesis:     *cfg.Genesis,
-		store:       cfg.Store,
-		roomKey:     cfg.RoomKey,
-		nodeRole:    cfg.NodeRole,
+		cfg:       cfg,
+		gw:        gw,
+		qgw:       qgw,
+		quicErr:   make(chan error, 1),
+		peers:     newPeerTable(cfg.MaxLeaves),
+		penalties: newPenaltyBox(),
+		sources:   newSourceLimits(),
+		queries:   newTokenBucket(globalQueryBurst, globalQueryRefill),
+		messages:  newTokenBucket(globalMessageBurst, globalMessageRefill),
+		dialSem:   make(chan struct{}, maxConcurrentDials),
+		myID:      hex.EncodeToString(qgw.ID()),
+		started:   time.Now(),
+		rooms:     rooms,
+		byOverlay: make(map[string]*roomContext),
+		byRoom:    make(map[string]*roomContext),
+		database:  database,
+	}
+	if len(rooms) > 0 {
+		n.room = rooms[0]
+	}
+	for _, room := range rooms {
+		n.byOverlay[string(room.overlayID)] = room
+		n.byRoom[string(room.genesis.RoomKey)] = room
+	}
+	n.ctx, n.cancel = context.WithCancel(context.Background())
+	if cfg.DM != nil {
+		n.inbox = newInboxService(n, *cfg.DM)
+	}
+	n.resolveRoomAlias = func(ctx context.Context, alias string) ([]byte, error) {
+		return tondns.ResolveRoom(ctx, cfg.ConfigURL, alias)
+	}
+	if n.hasSequencerRoom() {
+		n.catalog, err = newRoomCatalog(n)
+		if err != nil {
+			n.cancel()
+			qgw.Close()
+			gw.Close()
+			return nil, err
+		}
 	}
 	if cfg.ResolveIdentity != nil {
 		n.resolveIdentity = cfg.ResolveIdentity
@@ -196,11 +226,12 @@ func New(cfg Config) (*Node, error) {
 			return tondns.ResolveIdentity(ctx, cfg.ConfigURL, domain)
 		}
 	}
-	qgw.SetConnectionHandler(func(peer *quic.Peer) error { return n.onInbound(roomnet.Wrap(peer)) })
+	qgw.SetConnectionHandler(func(peer *roomnet.RawPeer) error { return n.onInbound(roomnet.Wrap(peer)) })
 
 	if cfg.Advertise != "" {
 		addr, err := parseAddress(cfg.Advertise)
 		if err != nil {
+			n.cancel()
 			qgw.Close()
 			gw.Close()
 			return nil, err
@@ -210,23 +241,42 @@ func New(cfg Config) (*Node, error) {
 
 	packet, err := listenQUIC(cfg.Listen)
 	if err != nil {
+		n.cancel()
 		qgw.Close()
 		gw.Close()
 		return nil, fmt.Errorf("start TON QUIC server on %s: %w", cfg.Listen, err)
 	}
 	n.quicPacket = packet
+	if n.inbox != nil {
+		if cfg.DM.Payments != nil {
+			pctx, cancel := context.WithTimeout(n.ctx, 30*time.Second)
+			n.payments, err = payments.New(pctx, n.database, cfg.Key.Public().(ed25519.PublicKey), *cfg.DM.Payments)
+			cancel()
+			if err != nil {
+				n.Close()
+				return nil, err
+			}
+			n.cfg.DM.Limits.PaidOffers = n.payments.Offers()
+		}
+		n.relays, err = newRelayDirectory(n)
+		if err != nil {
+			n.Close()
+			return nil, err
+		}
+		n.holders, err = newInboxHolders(n)
+		if err != nil {
+			n.Close()
+			return nil, err
+		}
+	}
 	go func() { n.quicErr <- qgw.Serve(packet) }()
 	select {
 	case <-packet.ready:
 	case err := <-n.quicErr:
-		packet.Close()
-		qgw.Close()
-		gw.Close()
+		n.Close()
 		return nil, fmt.Errorf("start TON QUIC server on %s: %w", cfg.Listen, err)
 	case <-time.After(5 * time.Second):
-		qgw.Close()
-		packet.Close()
-		gw.Close()
+		n.Close()
 		return nil, fmt.Errorf("start TON QUIC server on %s: timed out", cfg.Listen)
 	}
 	return n, nil
@@ -248,24 +298,24 @@ func listenQUIC(listen string) (*readyPacketConn, error) {
 	return &readyPacketConn{UDPConn: conn, ready: make(chan struct{}), batch: ipv4.NewPacketConn(conn)}, nil
 }
 
-func (n *Node) verifyIdentityDomain(ctx context.Context, domain string, key []byte, now time.Time) error {
+func (n *roomRuntime) verifyIdentityDomain(ctx context.Context, domain string, key []byte, now time.Time) error {
 	if domain == "" {
 		return nil
 	}
-	n.domainMu.Lock()
-	if cached, ok := n.domainCache[domain]; ok && now.Before(cached.expires) && bytes.Equal(cached.key, key) {
-		n.domainMu.Unlock()
+	n.room.domainMu.Lock()
+	if cached, ok := n.room.domainCache[domain]; ok && now.Before(cached.expires) && bytes.Equal(cached.key, key) {
+		n.room.domainMu.Unlock()
 		return nil
 	}
-	n.domainMu.Unlock()
+	n.room.domainMu.Unlock()
 
 	resolved, err := n.resolveIdentity(ctx, domain)
 	if err != nil || !bytes.Equal(resolved, key) {
 		return fmt.Errorf("identity domain does not resolve to author")
 	}
-	n.domainMu.Lock()
-	n.domainCache[domain] = identityDomainCache{key: append([]byte(nil), key...), expires: now.Add(5 * time.Minute)}
-	n.domainMu.Unlock()
+	n.room.domainMu.Lock()
+	n.room.domainCache[domain] = identityDomainCache{key: append([]byte(nil), key...), expires: now.Add(5 * time.Minute)}
+	n.room.domainMu.Unlock()
 	return nil
 }
 
@@ -289,7 +339,12 @@ func (n *Node) onInbound(peer *roomnet.Peer) error {
 	return nil
 }
 
-func (n *Node) publisher() *dht.Publisher { return n.pub.Load() }
+func (n *Node) publisher() roomPublisher {
+	if n.room == nil {
+		return nil
+	}
+	return n.forRoom(n.room).publisher()
+}
 
 func (n *Node) acquireDial() bool {
 	select {
@@ -305,12 +360,35 @@ func (n *Node) releaseDial() { <-n.dialSem }
 func (n *Node) ADNLID() []byte { return n.qgw.ID() }
 
 func (n *Node) Close() error {
-	quicErr := n.qgw.Close()
-	packetErr := n.quicPacket.Close()
-	if errors.Is(packetErr, net.ErrClosed) {
-		packetErr = nil
-	}
-	return errors.Join(quicErr, packetErr, n.gw.Close())
+	n.closeOnce.Do(func() {
+		n.runMu.Lock()
+		n.closed = true
+		n.cancel()
+		if n.runCancel != nil {
+			n.runCancel()
+		}
+		done := n.runDone
+		n.runMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		quicErr := n.qgw.Close()
+		if n.payments != nil {
+			n.payments.Close()
+		}
+		if n.inbox != nil {
+			n.inbox.close()
+		}
+		if n.holders != nil {
+			n.holders.close()
+		}
+		packetErr := n.quicPacket.Close()
+		if errors.Is(packetErr, net.ErrClosed) {
+			packetErr = nil
+		}
+		n.closeErr = errors.Join(quicErr, packetErr, n.gw.Close())
+	})
+	return n.closeErr
 }
 
 func (n *Node) countsString() string {
@@ -319,19 +397,9 @@ func (n *Node) countsString() string {
 }
 
 func (n *Node) Status() control.Status {
-	members, nodes := n.peers.counts()
-	roomName := n.genesis.Name
-	roomID, _ := community.RoomKeyText(n.genesis.RoomKey)
-	var seqno int64
-	ready := true
-	if state, err := n.store.State(context.Background()); err == nil {
-		roomName = state.Name
-	}
-	if head, err := n.store.Head(context.Background()); err == nil {
-		seqno = head.Seqno
-	}
-	if n.nodeRole == community.NodeRoleRelay {
-		ready = n.store.ReplicaReady(context.Background()) == nil
+	var rooms []control.RoomStatus
+	for _, room := range n.roomList() {
+		rooms = append(rooms, n.forRoom(room).status())
 	}
 	return control.Status{
 		ADNLID:    base64.StdEncoding.EncodeToString(n.qgw.ID()),
@@ -355,29 +423,39 @@ func (n *Node) Status() control.Status {
 			SlowPeerDisconnects: n.stats.slowPeerDisconnects.Load(),
 			ReplayedItems:       n.stats.replayedItems.Load(),
 		},
-		Rooms: []control.RoomStatus{{
-			RoomID:     roomID,
-			Name:       roomName,
-			OverlayID:  base64.StdEncoding.EncodeToString(n.cfg.OverlayID),
-			Members:    members,
-			Neighbours: nodes,
-			Seqno:      seqno,
-			NodeRole:   n.nodeRole,
-			Ready:      ready,
-		}},
+		Rooms: rooms,
 	}
 }
 
 func (n *Node) Run(ctx context.Context) error {
-	if !n.cfg.LocalOnly && n.cfg.Advertise == "" {
+	if (len(n.roomList()) > 0 || n.relays != nil) && !n.cfg.LocalOnly && n.cfg.Advertise == "" {
 		return errors.New("public TON QUIC advertise address is required")
 	}
-	if n.nodeRole == community.NodeRoleSequencer {
+	n.runMu.Lock()
+	if n.closed || n.runDone != nil {
+		n.runMu.Unlock()
+		return errors.New("node is closed or already running")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	n.runCancel, n.runDone = cancel, done
+	n.runMu.Unlock()
+	var workers sync.WaitGroup
+	start := func(work func()) { workers.Add(1); go func() { defer workers.Done(); work() }() }
+	defer func() {
+		cancel()
+		workers.Wait()
+		n.runMu.Lock()
+		n.runCancel = nil
+		close(done)
+		n.runMu.Unlock()
+	}()
+	if n.hasSequencerRoom() {
 		ready := make(chan struct{})
 		serveErr := make(chan error, 1)
-		go func() {
+		start(func() {
 			serveErr <- control.ServeWithMutationsReady(ctx, n.cfg.Socket, n.Status, n.submitLocal, ready)
-		}()
+		})
 		select {
 		case <-ready:
 		case err := <-serveErr:
@@ -385,42 +463,82 @@ func (n *Node) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		}
-		go func() {
+		start(func() {
 			if err := <-serveErr; err != nil && ctx.Err() == nil {
 				log.Printf("control socket: %v", err)
 			}
-		}()
+		})
 	} else if n.cfg.Socket != "" {
-		go func() {
+		start(func() {
 			if err := control.Serve(ctx, n.cfg.Socket, n.Status); err != nil {
 				log.Printf("control socket: %v", err)
 			}
-		}()
+		})
 	}
-	if n.cfg.LocalOnly {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-n.quicErr:
-			if err == nil {
-				return errors.New("TON QUIC server stopped")
+	if !n.cfg.LocalOnly && (len(n.roomList()) > 0 || n.relays != nil) {
+		create := n.newPublishers
+		if create == nil {
+			create = n.createPublishers
+		}
+		pubs, globals, closePublishers, err := create(ctx)
+		if err != nil {
+			return fmt.Errorf("dht publisher: %w", err)
+		}
+		// Stop and join all borrowers before closing the shared DHT owner.
+		defer func() {
+			cancel()
+			workers.Wait()
+			if n.holders != nil {
+				n.holders.setPublisher(nil)
 			}
-			return fmt.Errorf("TON QUIC server: %w", err)
+			if closePublishers != nil {
+				closePublishers()
+			}
+			for _, r := range n.roomList() {
+				r.pub.Store(nil)
+			}
+			for _, global := range n.globalOverlays() {
+				global.pub.Store(nil)
+			}
+		}()
+		if len(pubs) != len(n.roomList()) {
+			return errors.New("missing room publisher")
+		}
+		for i, room := range n.roomList() {
+			pub := pubs[i]
+			room.pub.Store(&roomPublication{pub})
+			r := n.forRoom(room)
+			start(func() { pub.Run(ctx) })
+			start(func() { r.discoveryLoop(ctx) })
+		}
+		for _, global := range n.globalOverlays() {
+			pub := globals[global.name]
+			if pub == nil {
+				return fmt.Errorf("missing %s publisher", global.name)
+			}
+			global.pub.Store(&roomPublication{pub})
+			start(func() { pub.Run(ctx) })
+		}
+		if n.holders != nil {
+			n.holders.setPublisher(n.relays.pub.Load())
 		}
 	}
-
-	pub, err := dht.NewPublisher(ctx, n.gw, n.cfg.ConfigURL, n.cfg.Key, n.overlayKey(), n.cfg.OverlayID)
-	if err != nil {
-		return fmt.Errorf("dht publisher: %w", err)
+	for _, global := range n.globalOverlays() {
+		start(func() { global.run(ctx) })
 	}
-	n.pub.Store(pub)
-
-	go pub.Run(ctx)
-	go n.discoveryLoop(ctx)
-	go n.databaseMaintenanceLoop(ctx)
-	go n.peerMaintenanceLoop(ctx)
-	if n.nodeRole == community.NodeRoleRelay {
-		go n.replicaReconcileLoop(ctx)
+	if n.holders != nil {
+		start(func() { n.holders.run(ctx) })
+	}
+	start(func() { n.databaseMaintenanceLoop(ctx) })
+	if n.payments != nil {
+		start(func() { n.paymentMaintenanceLoop(ctx) })
+	}
+	start(func() { n.peerMaintenanceLoop(ctx) })
+	for _, room := range n.roomList() {
+		if room.role == community.NodeRoleRelay {
+			r := n.forRoom(room)
+			start(func() { r.replicaReconcileLoop(ctx) })
+		}
 	}
 
 	select {
@@ -434,49 +552,118 @@ func (n *Node) Run(ctx context.Context) error {
 	}
 }
 
-func (n *Node) replicaReconcileLoop(ctx context.Context) {
+func (n *Node) createPublishers(ctx context.Context) ([]roomPublisher, map[string]roomPublisher, func(), error) {
+	rooms := n.roomList()
+	var name, id []byte
+	if len(rooms) > 0 {
+		name, id = rooms[0].genesis.RoomKey, rooms[0].overlayID
+	} else if n.relays != nil {
+		name, id = []byte(ov.Relays), n.relays.id
+	} else {
+		return nil, nil, nil, errors.New("no overlay to publish")
+	}
+	owner, err := dht.NewPublisher(ctx, n.gw, n.cfg.ConfigURL, n.cfg.Key, name, id)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pubs := make([]roomPublisher, len(rooms))
+	for i, room := range rooms {
+		pubs[i] = owner.ForRoom(room.genesis.RoomKey, room.overlayID)
+	}
+	globals := make(map[string]roomPublisher)
+	for _, global := range n.globalOverlays() {
+		globals[global.name] = owner.ForRoom([]byte(global.name), global.id)
+	}
+	return pubs, globals, owner.Close, nil
+}
+
+func (n *roomRuntime) replicaReconcileLoop(ctx context.Context) {
 	ticker := time.NewTicker(replicaReconcileEach)
 	defer ticker.Stop()
 	for {
+		if err := n.reconcileReplicaOnce(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("replica reconcile: %v", err)
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-		}
-		err := n.reconcileReplicaOnce()
-		if err != nil && ctx.Err() == nil {
-			log.Printf("replica reconcile: %v", err)
 		}
 	}
 }
 
 func (n *Node) reconcileReplicaOnce() error {
+	var failures []error
+	for _, room := range n.roomList() {
+		r := n.forRoom(room)
+		if room.role != community.NodeRoleRelay {
+			continue
+		}
+		err := r.reconcileReplicaOnce(n.backgroundContext())
+		if err != nil {
+			failures = append(failures, err)
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (n *roomRuntime) reconcileReplicaOnce(ctx context.Context) error {
 	sequencer, ok := n.sequencerPeer()
 	if !ok {
 		return nil
 	}
-	n.replicaMu.Lock()
-	defer n.replicaMu.Unlock()
-	return n.syncReplicaLocked(sequencer)
+	n.room.replicaMu.Lock()
+	defer n.room.replicaMu.Unlock()
+	return n.syncReplicaContext(ctx, sequencer)
+}
+
+func (n *Node) backgroundContext() context.Context {
+	if n.ctx != nil {
+		return n.ctx
+	}
+	return context.Background()
 }
 
 func (n *Node) databaseMaintenanceLoop(ctx context.Context) {
 	ticker := time.NewTicker(databaseCheckpointEach)
 	defer ticker.Stop()
+	var inboxTick <-chan time.Time
+	if n.inbox != nil {
+		sweep := time.NewTicker(time.Second)
+		defer sweep.Stop()
+		inboxTick = sweep.C
+		n.maintainInboxes(ctx, time.Now())
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-inboxTick:
+			n.maintainInboxes(ctx, now)
 		case <-ticker.C:
-			if err := n.store.Checkpoint(ctx); err != nil {
+			if err := n.database.Checkpoint(ctx); err != nil {
 				log.Printf("database checkpoint: %v", err)
 			}
 		}
 	}
 }
 
+func (n *Node) maintainInboxes(ctx context.Context, now time.Time) {
+	n.evictIdlePeers(now)
+	n.inbox.order.Lock()
+	defer n.inbox.order.Unlock()
+	if _, err := n.database.ExpireInboxes(ctx, now); err != nil && ctx.Err() == nil {
+		log.Printf("inbox expiry: %v", err)
+	}
+	if n.holders != nil {
+		if err := n.holders.restore(ctx, now); err != nil && ctx.Err() == nil {
+			log.Printf("inbox holders: %v", err)
+		}
+	}
+}
+
 func (n *Node) overlayKey() []byte {
-	return n.genesis.RoomKey
+	return n.room.genesis.RoomKey
 }
 
 func parseAddress(hostPort string) (address.Address, error) {

@@ -48,3 +48,80 @@ jobs:
             echo "Building $target"
             GOOS="${target%/*}" GOARCH="${target#*/}" go build -trimpath ./...
           done
+
+  notify:
+    needs: test
+    runs-on: ubuntu-latest
+    if: always() && github.event_name == 'push' && github.ref_name == 'main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v4
+        with:
+          fetch-depth: 0
+
+      - name: Send Telegram notification
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          VALIDATE_RESULT: ${{ needs.test.result }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+          PUSH_SIZE: ${{ github.event.size }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram secrets not configured, skipping"
+            exit 0
+          fi
+
+          NULL_SHA="0000000000000000000000000000000000000000"
+          REPO_URL="${{ github.server_url }}/${{ github.repository }}"
+
+          # One summary notification per push (avoid per-commit spam)
+          if [ -n "$BRANCH" ]; then
+            if [ "$BEFORE_SHA" = "$NULL_SHA" ]; then
+              RANGE="$AFTER_SHA"
+              URL="$REPO_URL/commits/$BRANCH"
+            else
+              RANGE="$BEFORE_SHA..$AFTER_SHA"
+              URL="$REPO_URL/compare/$BEFORE_SHA...$AFTER_SHA"
+            fi
+            COUNT="$PUSH_SIZE"
+            case "$COUNT" in
+              ''|*[!0-9]*) COUNT=$(git rev-list --count "$RANGE") ;;
+            esac
+            if [ "$COUNT" -eq 0 ]; then
+              COUNT=1
+              RANGE="$AFTER_SHA"
+            fi
+            NOUN=commits; [ "$COUNT" = "1" ] && NOUN=commit
+            REPO_NAME=${REPO_URL##*/}
+            LABEL=$(printf '%s' "$BRANCH" | tr '[:lower:]' '[:upper:]')
+            TEXT="<b>[$LABEL] $REPO_NAME</b>"
+            if [ "$VALIDATE_RESULT" = "success" ]; then
+              printf -v TEXT '%s\n%s %s pushed to %s' "$TEXT" "$COUNT" "$NOUN" "$BRANCH"
+            else
+              printf -v TEXT '%s\nCI failed on %s (%s %s)' "$TEXT" "$BRANCH" "$COUNT" "$NOUN"
+            fi
+            # Commit titles (HTML-escaped), oldest first, capped to avoid huge messages.
+            MAX=50
+            TITLE_LIMIT="$COUNT"; [ "$TITLE_LIMIT" -gt "$MAX" ] && TITLE_LIMIT="$MAX"
+            TITLES=$(git log --reverse --max-count="$TITLE_LIMIT" --pretty=format:'%s' "$RANGE" \
+              | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')
+            if [ "$COUNT" -gt "$MAX" ]; then
+              printf -v TITLES '%s\n… and %s more' "$TITLES" "$((COUNT - MAX))"
+            fi
+            if [ "$COUNT" -gt 1 ]; then
+              # Multiple commits: collapse the title list into an expandable quote.
+              printf -v TEXT '%s\n\n<blockquote expandable>%s</blockquote>' "$TEXT" "$TITLES"
+            elif [ -n "$TITLES" ]; then
+              printf -v TEXT '%s\n\n<blockquote>%s</blockquote>' "$TEXT" "$TITLES"
+            fi
+            printf -v TEXT '%s\n\n<a href="%s">View commits</a>' "$TEXT" "$URL"
+            curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              -d chat_id="${TELEGRAM_CHAT_ID}" \
+              -d parse_mode="HTML" \
+              -d disable_web_page_preview="true" \
+              --data-urlencode text="$TEXT"
+            exit 0
+          fi

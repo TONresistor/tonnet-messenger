@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"net"
 	"path/filepath"
 	"sync/atomic"
@@ -16,19 +17,25 @@ import (
 	"github.com/TONresistor/tonnet-messenger/internal/replica"
 	"github.com/TONresistor/tonnet-messenger/internal/roomnet"
 	"github.com/TONresistor/tonnet-messenger/internal/store"
-	"github.com/xssnick/tonutils-go/adnl/quic"
 )
 
 type pendingFixture struct {
-	genesis  community.Genesis
-	database *store.Store
-	address  string
-	mode     atomic.Int32
-	submits  atomic.Int32
-	proposal chan community.EventProposal
+	room        ed25519.PrivateKey
+	endpoint    ed25519.PublicKey
+	overlayCode atomic.Int32
+	genesis     community.Genesis
+	database    *store.Store
+	address     string
+	mode        atomic.Int32
+	submits     atomic.Int32
+	proposal    chan community.EventProposal
 }
 
 func newPendingFixture(t *testing.T) *pendingFixture {
+	return newPendingEndpoint(t, false)
+}
+
+func newPendingEndpoint(t *testing.T, relayed bool) *pendingFixture {
 	t.Helper()
 	roomKey, nodeKey := clientTestPrivateKey(t), clientTestPrivateKey(t)
 	genesis, err := community.NewGenesis(roomKey, nodeKey, time.Now(), "Pending", "", true, nil)
@@ -43,14 +50,22 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 	if err := database.Initialize(context.Background(), genesis, roomKey); err != nil {
 		t.Fatal(err)
 	}
-	fixture := &pendingFixture{genesis: genesis, database: database, proposal: make(chan community.EventProposal, 8)}
-	gateway, err := roomnet.NewGateway(nodeKey)
+	fixture := &pendingFixture{room: roomKey, genesis: genesis, database: database, proposal: make(chan community.EventProposal, 8)}
+	endpointKey := nodeKey
+	if relayed {
+		endpointKey = clientTestPrivateKey(t)
+	}
+	fixture.endpoint = endpointKey.Public().(ed25519.PublicKey)
+	gateway, err := roomnet.NewGateway(endpointKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway.SetConnectionHandler(func(raw *quic.Peer) error {
+	gateway.SetConnectionHandler(func(raw *roomnet.RawPeer) error {
 		peer := roomnet.Wrap(raw)
 		peer.SetQueryHandler(func(query *roomnet.Query) error {
+			if selected, err := selectTestRoomQuery(query, genesis.RoomKey); err != nil || !selected {
+				return err
+			}
 			ctx := context.Background()
 			switch request := query.Data.(type) {
 			case community.GetRoomGenesis:
@@ -66,6 +81,17 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 				if err != nil {
 					return err
 				}
+				if fixture.mode.Load() == 4 && head.Seqno > 1 {
+					old, err := community.SignRoomState(roomKey, community.RoomState{
+						RoomID: state.RoomID, RevisionSeqno: state.RevisionSeqno, RevisionHash: state.RevisionHash,
+						Name: state.Name, Description: state.Description, WritePolicy: state.WritePolicy,
+						Admins: state.Admins, Moderators: state.Moderators, PinnedMessages: state.PinnedMessages,
+					})
+					if err != nil {
+						return err
+					}
+					return query.Answer(old)
+				}
 				return query.Answer(community.RoomStateResult{State: state, Stats: community.RoomStats{NodeRole: community.NodeRoleSequencer, Ready: true, ReplicaSeqno: head.Seqno, ReplicaHash: head.Hash}})
 			case community.GetEvents:
 				events, err := database.Events(ctx, request.AfterSeqno, int(request.Limit))
@@ -76,6 +102,9 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 			case community.SubmitEvent:
 				fixture.submits.Add(1)
 				fixture.proposal <- request.Proposal
+				if code := fixture.overlayCode.Load(); code != 0 {
+					return query.Answer(community.OverlayRejectedV1{Code: code, Message: "wrapper rejected"})
+				}
 				if fixture.mode.Load() == 2 {
 					return query.Answer(community.SubmitRejected{Code: community.RejectPermissionDenied, Message: "denied"})
 				}
@@ -130,7 +159,7 @@ func (fixture *pendingFixture) connect(t *testing.T, stateDir string) (*Client, 
 	if err := instance.store.addRoom(ctx, fixture.genesis.RoomKey, keyText(fixture.genesis.RoomKey), nil); err != nil {
 		t.Fatal(err)
 	}
-	session, err := replica.DialRoom(ctx, replica.Config{RoomID: fixture.genesis.RoomKey, NodeKey: instance.key, DirectAddress: fixture.address, DirectPublic: ed25519.PublicKey(fixture.genesis.NodeKey)})
+	session, err := replica.DialRoom(ctx, replica.Config{RoomID: fixture.genesis.RoomKey, NodeKey: instance.key, DirectAddress: fixture.address, DirectPublic: fixture.endpoint})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,5 +286,126 @@ func TestPendingRejectionsAndDiscard(t *testing.T) {
 	}
 	if pending, err := instance.GetPending(context.Background(), room); err != nil || pending == nil {
 		t.Fatalf("unknown rejection lost operation: %#v %v", pending, err)
+	}
+}
+
+func TestV2StateDuringMutationIsProtocolErrorAndKeepsCommit(t *testing.T) {
+	fixture := newPendingFixture(t)
+	instance, handle := fixture.connect(t, t.TempDir())
+	grant, err := community.SignProposal(fixture.room, fixture.genesis.NodeKey, community.EventProposal{
+		RoomID: fixture.genesis.RoomKey, Nonce: make([]byte, 32), Timestamp: time.Now().Unix(),
+		Body: community.EventAdminGrant{SubjectKey: instance.key.Public().(ed25519.PublicKey)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.database.Commit(context.Background(), grant, fixture.room, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	handle.historyMu.Lock()
+	err = handle.syncSessionLocked(context.Background(), handle.session, handle.sessionEpoch)
+	handle.historyMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.mode.Store(4)
+	_, err = instance.SubmitMutation(context.Background(), keyText(fixture.genesis.RoomKey), community.EventMetadata{Name: "Updated"})
+	var operation *OperationError
+	if !errors.As(err, &operation) || operation.Code != "PROTOCOL_ERROR" || operation.Outcome != "committed" {
+		t.Fatalf("mutation error=%v", err)
+	}
+	pending, err := instance.GetPending(context.Background(), keyText(fixture.genesis.RoomKey))
+	if err != nil || pending == nil || pending.Status != "committed" {
+		t.Fatalf("pending=%#v err=%v", pending, err)
+	}
+}
+
+func TestWrapperRejectionsPreserveSubmissionJournal(t *testing.T) {
+	for _, code := range []int32{community.RejectMalformedRequest, community.RejectOverlayNotServed} {
+		for _, relayed := range []bool{false, true} {
+			for _, retried := range []bool{false, true} {
+				t.Run(fmt.Sprintf("code%d_relay%v_retry%v", code, relayed, retried), func(t *testing.T) {
+					f := newPendingEndpoint(t, relayed)
+					instance, handle := f.connect(t, t.TempDir())
+					ctx := context.Background()
+					room := keyText(f.genesis.RoomKey)
+					// Calibrate this session using the existing clock cache. These
+					// tests exercise submission outcomes, independently of discovery.
+					handle.clockMu.Lock()
+					handle.clockSession = handle.session
+					handle.clockEpoch = handle.sessionEpoch
+					handle.clockRemote = time.Now().Unix()
+					handle.clockCalibrated = time.Now()
+					handle.clockMu.Unlock()
+					var original community.EventProposal
+					if retried {
+						f.mode.Store(1)
+						_, err := instance.SendMessage(ctx, room, "exact proposal")
+						var uncertain *OperationError
+						if !errors.As(err, &uncertain) || uncertain.Code != "SEND_UNCERTAIN" {
+							t.Fatalf("first attempt: %v", err)
+						}
+						original = <-f.proposal
+						f.mode.Store(0)
+					}
+					f.overlayCode.Store(code)
+					var err error
+					if retried {
+						pending, e := instance.GetPending(ctx, room)
+						if e != nil || pending == nil {
+							t.Fatalf("missing pending: %v", e)
+						}
+						_, err = instance.RetryPending(ctx, room, pending.EventID)
+					} else {
+						_, err = instance.SendMessage(ctx, room, "exact proposal")
+					}
+					got := <-f.proposal
+					if retried {
+						before, _ := community.Encode(original)
+						after, _ := community.Encode(got)
+						if !bytes.Equal(before, after) {
+							t.Fatal("wrapper retry changed proposal bytes")
+						}
+					}
+					pending, e := instance.GetPending(ctx, room)
+					if e != nil {
+						t.Fatal(e)
+					}
+					var rejected *RejectedError
+					if !errors.As(err, &rejected) || rejected.Code != code {
+						t.Fatalf("wire code lost: %v", err)
+					}
+					var uncertain *OperationError
+					if !relayed && !retried {
+						if errors.As(err, &uncertain) || pending != nil {
+							t.Fatalf("definitive wrapper rejection retained journal: %+v %v", pending, err)
+						}
+					} else {
+						if !errors.As(err, &uncertain) || uncertain.Code != "SEND_UNCERTAIN" || uncertain.Room != room || pending == nil || uncertain.EventID != pending.EventID {
+							t.Fatalf("uncertain rejection lost journal metadata: %+v %v", pending, err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestInvalidWrapperRejectionsAreProtocolErrorsAndKeepJournal(t *testing.T) {
+	for _, code := range []int32{2, 20} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			f := newPendingFixture(t)
+			instance, _ := f.connect(t, t.TempDir())
+			f.overlayCode.Store(code)
+			room := keyText(f.genesis.RoomKey)
+			_, err := instance.SendMessage(context.Background(), room, "unknown wrapper code")
+			var failure *OperationError
+			if !errors.As(err, &failure) || failure.Code != "PROTOCOL_ERROR" {
+				t.Fatalf("invalid wrapper code: %v", err)
+			}
+			if pending, e := instance.GetPending(context.Background(), room); e != nil || pending == nil {
+				t.Fatalf("protocol error lost journal: %+v %v", pending, e)
+			}
+		})
 	}
 }

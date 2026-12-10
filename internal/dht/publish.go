@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl"
@@ -44,6 +45,32 @@ type Publisher struct {
 	key       ed25519.PrivateKey
 	room      []byte
 	overlayID []byte
+	close     func()
+	closeOnce sync.Once
+}
+
+// Discovery borrows the existing lookup implementation without publishing.
+type Discovery interface {
+	FindOverlayNodes(context.Context, []byte) (*overlay.NodesList, error)
+	ResolveAll(context.Context, []byte) ([]string, ed25519.PublicKey, error)
+	Close()
+}
+
+func NewDiscovery(ctx context.Context, cfgURL string) (Discovery, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	gw := adnl.NewGateway(key)
+	if err := gw.StartClient(); err != nil {
+		return nil, err
+	}
+	p, err := NewPublisher(ctx, gw, cfgURL, key, nil, nil)
+	if err != nil {
+		gw.Close()
+		return nil, err
+	}
+	return p, nil
 }
 
 func NewPublisher(ctx context.Context, gw *adnl.Gateway, cfgURL string, key ed25519.PrivateKey, room, overlayID []byte) (*Publisher, error) {
@@ -51,7 +78,22 @@ func NewPublisher(ctx context.Context, gw *adnl.Gateway, cfgURL string, key ed25
 	if err != nil {
 		return nil, err
 	}
-	return &Publisher{d: d, gw: gw, key: key, room: room, overlayID: overlayID}, nil
+	p := &Publisher{d: d, gw: gw, key: bytes.Clone(key), room: bytes.Clone(room), overlayID: bytes.Clone(overlayID), close: d.Close}
+	return p, nil
+}
+
+// ForRoom borrows the same DHT client and gateway. Only the original publisher
+// owns their lifetime: upstream Client.Close also closes the gateway.
+func (p *Publisher) ForRoom(room, overlayID []byte) *Publisher {
+	return &Publisher{d: p.d, gw: p.gw, key: p.key, room: bytes.Clone(room), overlayID: bytes.Clone(overlayID)}
+}
+
+func (p *Publisher) Close() {
+	p.closeOnce.Do(func() {
+		if p.close != nil {
+			p.close()
+		}
+	})
 }
 
 func nextPublishDelay(addrOK, overlayOK bool) time.Duration {
@@ -141,19 +183,43 @@ func (p *Publisher) publishAddress(ctx context.Context) bool {
 	return true
 }
 
-func (p *Publisher) publishOverlay(ctx context.Context) bool {
+// PublishOverlay borrows the shared DHT owner for one namespace publication.
+// key is the raw pub.overlay name, not its hashed overlay ID. It never writes
+// the node's address record or owns another client/transport lifetime.
+func (p *Publisher) PublishOverlay(ctx context.Context, key []byte, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	id, err := tl.Hash(keys.PublicKeyOverlay{Key: key})
+	if err != nil {
+		return err
+	}
+	return p.storeOverlay(ctx, key, id, now)
+}
+
+func (p *Publisher) storeOverlay(ctx context.Context, key, id []byte, now time.Time) error {
 	node := overlay.Node{
 		ID:      keys.PublicKeyED25519{Key: p.key.Public().(ed25519.PublicKey)},
-		Overlay: p.overlayID,
-		Version: int32(time.Now().Unix()),
+		Overlay: id,
+		Version: int32(now.Unix()),
 	}
 	if err := node.Sign(p.key); err != nil {
-		log.Printf("sign overlay node: %v", err)
-		return false
+		return err
 	}
+	copies, _, err := p.d.StoreOverlayNodes(ctx, key, &overlay.NodesList{List: []overlay.Node{node}}, RecordTTL)
+	if err != nil {
+		return err
+	}
+	if copies < 1 {
+		return fmt.Errorf("stored 0 overlay copies")
+	}
+	return nil
+}
+
+func (p *Publisher) publishOverlay(ctx context.Context) bool {
 	cctx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
-	if _, _, err := p.d.StoreOverlayNodes(cctx, p.room, &overlay.NodesList{List: []overlay.Node{node}}, RecordTTL); err != nil {
+	if err := p.storeOverlay(cctx, p.room, p.overlayID, time.Now()); err != nil {
 		log.Printf("dht storeOverlayNodes: %v", err)
 		return false
 	}

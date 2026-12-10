@@ -20,7 +20,7 @@ type RoomRecord struct {
 	Reference string
 	Bootstrap []byte
 	Genesis   community.Genesis
-	State     community.RoomState
+	State     community.RoomStateV3
 	HeadSeqno int64
 	HeadHash  []byte
 }
@@ -34,7 +34,7 @@ type clientQueryer interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
-const clientSchemaVersion = 2
+const clientSchemaVersion = 4
 
 func openClientStore(ctx context.Context, path string) (*clientStore, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -129,8 +129,29 @@ CREATE TABLE IF NOT EXISTS pending_operations (
     raw_proposal BLOB NOT NULL,
     raw_commit BLOB
 );
+CREATE TABLE IF NOT EXISTS received_inbox_dms (
+    inbox_id BLOB NOT NULL CHECK(length(inbox_id)=32),
+    dm_id BLOB NOT NULL CHECK(length(dm_id)=32),
+    raw_envelope BLOB NOT NULL,
+    PRIMARY KEY(inbox_id,dm_id)
+);
+CREATE TABLE IF NOT EXISTS inbox_cursors (
+    inbox_id BLOB NOT NULL CHECK(length(inbox_id)=32),
+    relay_key BLOB NOT NULL CHECK(length(relay_key)=32),
+    after_seqno INTEGER NOT NULL CHECK(after_seqno>=0),
+    PRIMARY KEY(inbox_id,relay_key)
+);
+CREATE TABLE IF NOT EXISTS pending_inbox_acks (
+    inbox_id BLOB NOT NULL CHECK(length(inbox_id)=32),
+    relay_key BLOB NOT NULL CHECK(length(relay_key)=32),
+    dm_id BLOB NOT NULL CHECK(length(dm_id)=32),
+    PRIMARY KEY(inbox_id,relay_key,dm_id)
+);
 `); err != nil {
 		return fmt.Errorf("client store migration: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, payerSchema); err != nil {
+		return err
 	}
 	if version < clientSchemaVersion {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO client_meta(key,value) VALUES ('schema_version',?)
@@ -218,7 +239,7 @@ FROM joined_rooms ORDER BY reference`)
 		if len(item.rawState) == 0 {
 			continue
 		}
-		state, err := community.DecodeRoomState(item.rawState)
+		state, err := community.DecodeRoomStateV3(item.rawState)
 		if err != nil || projection.ValidateState(state) != nil {
 			if err := s.clearRoomState(ctx, record.RoomKey); err != nil {
 				return err
@@ -273,7 +294,7 @@ func (s *clientStore) pinGenesis(ctx context.Context, roomKey []byte, genesis co
 	return tx.Commit()
 }
 
-func (s *clientStore) installRoom(ctx context.Context, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomState) error {
+func (s *clientStore) installRoom(ctx context.Context, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomStateV3) error {
 	rawState, err := community.Encode(state)
 	if err != nil {
 		return err
@@ -292,7 +313,7 @@ func (s *clientStore) installRoom(ctx context.Context, roomKey []byte, genesis c
 	return tx.Commit()
 }
 
-func (s *clientStore) updateState(ctx context.Context, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomState) error {
+func (s *clientStore) updateState(ctx context.Context, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomStateV3) error {
 	raw, err := community.Encode(state)
 	if err != nil {
 		return err
@@ -311,7 +332,7 @@ func (s *clientStore) updateState(ctx context.Context, roomKey []byte, genesis c
 	return tx.Commit()
 }
 
-func (s *clientStore) validateRoomState(ctx context.Context, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomState) error {
+func (s *clientStore) validateRoomState(ctx context.Context, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomStateV3) error {
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
@@ -320,7 +341,7 @@ func (s *clientStore) validateRoomState(ctx context.Context, roomKey []byte, gen
 	return validateRoomState(ctx, tx, roomKey, genesis, projection, state)
 }
 
-func validateRoomState(ctx context.Context, query clientQueryer, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomState) error {
+func validateRoomState(ctx context.Context, query clientQueryer, roomKey []byte, genesis community.Genesis, projection *community.Projection, state community.RoomStateV3) error {
 	if !bytes.Equal(genesis.RoomKey, roomKey) || !bytes.Equal(state.RoomID, roomKey) {
 		return fmt.Errorf("client store: room state belongs to another room")
 	}
@@ -417,7 +438,7 @@ func (s *clientStore) rooms(ctx context.Context) ([]RoomRecord, error) {
 			}
 		}
 		if len(rawState) > 0 {
-			record.State, err = community.DecodeRoomState(rawState)
+			record.State, err = community.DecodeRoomStateV3(rawState)
 			if err != nil {
 				return nil, err
 			}
@@ -446,7 +467,7 @@ func queryRoom(ctx context.Context, query clientQueryer, roomKey []byte) (RoomRe
 		}
 	}
 	if len(rawState) > 0 {
-		record.State, err = community.DecodeRoomState(rawState)
+		record.State, err = community.DecodeRoomStateV3(rawState)
 	}
 	return record, err
 }

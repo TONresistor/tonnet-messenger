@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/xssnick/tonutils-go/adnl"
@@ -23,6 +25,7 @@ import (
 )
 
 type Config struct {
+	Connector     *Connector
 	ConfigURL     string
 	RoomID        []byte
 	NodeKey       ed25519.PrivateKey
@@ -33,7 +36,7 @@ type Config struct {
 
 type Result struct {
 	Genesis community.Genesis
-	State   community.RoomState
+	State   community.RoomStateV3
 	Head    store.Head
 }
 
@@ -64,7 +67,7 @@ func Sync(ctx context.Context, cfg Config, database *store.Store) (Result, error
 	for {
 		var page community.EventList
 		queryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := client.peer.Query(queryCtx, community.GetEvents{AfterSeqno: head.Seqno, Limit: community.MaxPageLimit}, &page)
+		err := client.peer.QueryRoom(queryCtx, cfg.RoomID, community.GetEvents{AfterSeqno: head.Seqno, Limit: community.MaxPageLimit}, &page)
 		cancel()
 		if err != nil {
 			return Result{}, fmt.Errorf("replica: get events after %d: %w", head.Seqno, err)
@@ -87,7 +90,7 @@ func Sync(ctx context.Context, cfg Config, database *store.Store) (Result, error
 	}
 	var stateResult community.RoomStateResult
 	stateCtx, stateCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = client.peer.Query(stateCtx, community.GetRoomState{}, &stateResult)
+	err = client.peer.QueryRoom(stateCtx, cfg.RoomID, community.GetRoomState{}, &stateResult)
 	stateCancel()
 	if err != nil {
 		return Result{}, fmt.Errorf("replica: get room state: %w", err)
@@ -112,16 +115,24 @@ func Sync(ctx context.Context, cfg Config, database *store.Store) (Result, error
 }
 
 type connected struct {
-	genesis community.Genesis
-	peer    *roomnet.Peer
-	done    <-chan struct{}
+	genesis      community.Genesis
+	capabilities community.Capabilities
+	peer         *roomnet.Peer
+	done         <-chan struct{}
+	subscribe    func(func(any) error)
 }
 
 type Session struct {
 	Genesis community.Genesis
-	Peer    *roomnet.Peer
-	Done    <-chan struct{}
-	close   func()
+	// Capabilities belongs to the selected client-only connection, shared only
+	// through Connector leases. Reconnection always constructs and probes a new
+	// private Gateway; closing a lease never redials its connection.
+	Capabilities community.Capabilities
+	Peer         *roomnet.Peer
+	Done         <-chan struct{}
+	close        func()
+	subscribe    func(func(any) error)
+	closeOnce    sync.Once
 }
 
 func DialSequencer(ctx context.Context, cfg Config) (*Session, error) {
@@ -137,19 +148,38 @@ func dialRoom(ctx context.Context, cfg Config, requireSequencer bool) (*Session,
 	if err != nil {
 		return nil, err
 	}
-	return &Session{Genesis: connected.genesis, Peer: connected.peer, Done: connected.done, close: closeSession}, nil
+	return &Session{Genesis: connected.genesis, Capabilities: connected.capabilities, Peer: connected.peer, Done: connected.done, close: closeSession, subscribe: connected.subscribe}, nil
 }
 
 func (s *Session) Close() {
-	if s != nil && s.close != nil {
-		s.close()
-		s.close = nil
+	if s != nil {
+		s.closeOnce.Do(func() {
+			if s.close != nil {
+				s.close()
+			}
+		})
+	}
+}
+func (s *Session) SetMessageHandler(handler func(any) error) {
+	if s.subscribe != nil {
+		s.subscribe(handler)
+	} else {
+		s.Peer.SetMessageHandler(handler)
 	}
 }
 
 func connect(ctx context.Context, cfg Config, database *store.Store, requireSequencer bool) (*connected, func(), error) {
 	if len(cfg.RoomID) != ed25519.PublicKeySize || len(cfg.NodeKey) != ed25519.PrivateKeySize {
 		return nil, nil, fmt.Errorf("replica: invalid room or node key")
+	}
+	if cfg.Connector != nil && cfg.DirectAddress == "" {
+		if known := cfg.Connector.knownTargets(cfg.BootstrapADNL); len(known) > 0 {
+			if connection, closeConnection, err := connectTargets(ctx, cfg, database, requireSequencer, known); err == nil {
+				return connection, closeConnection, nil
+			} else if requireSequencer && errors.Is(err, roomnet.ErrMalformedAnswer) {
+				return nil, nil, err
+			}
+		}
 	}
 	var targets []target
 	if cfg.DirectAddress != "" {
@@ -177,35 +207,102 @@ func connect(ctx context.Context, cfg Config, database *store.Store, requireSequ
 			return nil, nil, err
 		}
 	}
-	gateway, err := roomnet.NewGateway(cfg.NodeKey)
-	if err != nil {
-		return nil, nil, err
-	}
-	closeClient := func() { gateway.Close() }
-	for _, candidate := range targets {
-		peer, err := gateway.DialDefault(ctx, candidate.public, candidate.address)
+	return connectTargets(ctx, cfg, database, requireSequencer, targets)
+}
+
+func connectTargets(ctx context.Context, cfg Config, database *store.Store, requireSequencer bool, targets []target) (*connected, func(), error) {
+	var gateway *roomnet.Gateway
+	var err error
+	if cfg.Connector == nil {
+		gateway, err = roomnet.NewGateway(cfg.NodeKey)
 		if err != nil {
-			continue
+			return nil, nil, err
 		}
-		wrapper := roomnet.Wrap(peer)
+	}
+	closeClient := func() {
+		if gateway != nil {
+			gateway.Close()
+		}
+	}
+	var lastQueryError error
+	var protocolError error
+	recordError := func(err error) {
+		lastQueryError = err
+		if errors.Is(err, roomnet.ErrMalformedAnswer) {
+			protocolError = err
+		}
+	}
+	for _, candidate := range targets {
+		var wrapper *roomnet.Peer
+		var capabilities community.Capabilities
+		var lease *connectionLease
+		var done <-chan struct{}
+		var release func()
+		if cfg.Connector != nil {
+			lease, err = cfg.Connector.acquire(ctx, cfg.NodeKey, candidate)
+			if err != nil {
+				recordError(err)
+				continue
+			}
+			wrapper = lease.entry.peer
+			capabilities = lease.entry.capabilities
+			done = lease.done
+			release = lease.close
+		} else {
+			peer, dialErr := gateway.DialDefault(ctx, candidate.public, candidate.address)
+			if dialErr != nil {
+				recordError(endpointDialError(dialErr))
+				continue
+			}
+			wrapper = roomnet.Wrap(peer)
+			done = wrapper.Done()
+			release = func() { peer.Close() }
+			probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+			capabilities, err = wrapper.ProbeCapabilities(probeCtx)
+			probeCancel()
+			if err != nil {
+				recordError(err)
+				release()
+				continue
+			}
+		}
 		var genesis community.Genesis
 		queryCtx, queryCancel := context.WithTimeout(ctx, 5*time.Second)
-		queryErr := wrapper.Query(queryCtx, community.GetRoomGenesis{}, &genesis)
+		queryErr := wrapper.QueryRoom(queryCtx, cfg.RoomID, community.GetRoomGenesis{}, &genesis)
 		queryCancel()
-		if queryErr != nil || genesis.Verify(time.Now()) != nil || !bytes.Equal(genesis.RoomKey, cfg.RoomID) ||
+		if queryErr != nil {
+			recordError(queryErr)
+			release()
+			continue
+		}
+		if genesis.Verify(time.Now()) != nil || !bytes.Equal(genesis.RoomKey, cfg.RoomID) ||
 			(requireSequencer && !bytes.Equal(genesis.NodeKey, candidate.public)) {
-			peer.Close()
+			recordError(fmt.Errorf("%w: invalid room genesis or sequencer identity", roomnet.ErrMalformedAnswer))
+			release()
 			continue
 		}
 		if database != nil {
 			if err := database.ValidateGenesis(ctx, genesis); err != nil {
-				peer.Close()
+				recordError(fmt.Errorf("%w: %w", roomnet.ErrMalformedAnswer, err))
+				release()
 				continue
 			}
 		}
-		return &connected{genesis: genesis, peer: wrapper, done: wrapper.Done()}, closeClient, nil
+		selectedClose := closeClient
+		var subscribe func(func(any) error)
+		if lease != nil {
+			selectedClose = release
+			subscribe = func(handler func(any) error) { lease.subscribe(cfg.RoomID, handler) }
+		}
+		return &connected{genesis: genesis, capabilities: capabilities, peer: wrapper, done: done, subscribe: subscribe}, selectedClose, nil
 	}
 	closeClient()
+	if protocolError != nil {
+		lastQueryError = protocolError
+	}
+	if lastQueryError != nil {
+		return nil, nil, fmt.Errorf("replica: no live room endpoint: %w", lastQueryError)
+	}
 	if !requireSequencer {
 		return nil, nil, fmt.Errorf("replica: no live room endpoint")
 	}
@@ -236,13 +333,15 @@ func resolveTargets(ctx context.Context, dhtClient *tondht.Client, roomID, boots
 		}
 	}
 	var targets []target
+	var identityError error
 	for _, id := range ids {
 		addresses, public, err := dhtClient.FindAddresses(ctx, id)
-		if err != nil || addresses == nil || len(public) != ed25519.PublicKeySize {
+		if err != nil || addresses == nil {
 			continue
 		}
 		resolvedID, err := community.KeyID(public)
 		if err != nil || !bytes.Equal(resolvedID, id) {
+			identityError = fmt.Errorf("%w: resolved identity does not match ADNL id", roomnet.ErrMalformedAnswer)
 			continue
 		}
 		for _, candidate := range addresses.Addresses {
@@ -266,6 +365,9 @@ func resolveTargets(ctx context.Context, dhtClient *tondht.Client, roomID, boots
 		targets = targets[:16]
 	}
 	if len(targets) == 0 {
+		if identityError != nil {
+			return nil, identityError
+		}
 		return nil, fmt.Errorf("replica: no dialable TON QUIC room nodes")
 	}
 	return targets, nil

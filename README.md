@@ -1,89 +1,53 @@
 # Tonnet Messenger
 
-[![The Open Network](https://img.shields.io/badge/The_Open_Network-0098EA?logo=ton&logoColor=white)](https://ton.org)
+Tonnet Messenger is an open-source messaging protocol built on TON QUIC. It supports self-hosted public rooms with verifiable message history and end-to-end encrypted direct messages that recipients can pick up when they come back online.
 
-Persistent public rooms and encrypted direct messages over TON QUIC.
+## Overview
 
-| Binary                    | Use                                                        |
-| ------------------------- | ---------------------------------------------------------- |
-| `tonnet-messenger`        | Interactive terminal client, CLI commands and JSON-RPC API |
-| `tonnet-messenger-server` | Authoritative room sequencer or verified relay             |
+**Identity and discovery:** Users and rooms are identified by public keys and can link a `.ton` or `.t.me` name through TON DNS. Clients find nodes through the TON DHT and authenticate connections with Ed25519 keys. Messages are sent and stored off-chain.
 
-Protocol and API: [PROTOCOL.md](PROTOCOL.md).
+**Public rooms:** Each room has one sequencer. It enforces the room’s posting rules, orders events, and signs the history. Clients and replicas verify that history independently. To join a room, use its public key or linked name.
 
-## Build
+**Direct messages:** DMs don’t require joining a room. The sender encrypts and signs the message on their device. Relays can see routing metadata, but not the message contents. They hold the encrypted message until the recipient acknowledges it or it expires.
 
-Requires **Go 1.26.7 or newer**. From the repository root:
+## Quick start
+
+Run these commands from the repository root with Go 1.26.7 or later.
+
+### Client
+
+Build and open the interactive client. You don’t need to run your own server.
 
 ```sh
 go build -o tonnet-messenger ./cmd/tonnet-messenger
-go build -o tonnet-messenger-server ./cmd/tonnet-messenger-server
-```
-
-## Client
-
-Open the interactive client:
-
-```sh
 ./tonnet-messenger
 ```
 
-Join rooms, send messages and manage your identity from the menu.
-To link a `.ton` or `.t.me` domain, scan the QR code and approve the transaction in the wallet that owns it.
+- **Join a room:** Choose **Join a room** and enter the room’s public key or linked name.
+- **Send a direct message:** Choose **Direct messages → New conversation** and enter the recipient’s public key or linked name. To share your own key, open **My identity**.
 
-Public history is saved locally. Direct messages require both users online and are kept only for the current session.
-The client stores its data in `~/.tonnet-messenger/client`.
+### Server
 
-If an operation's result is unknown, review it in **Room details → Pending operation**.
-Retry reuses the original proposal. Discarding its tracking does not cancel a possible commit.
+To host a public room, allow inbound UDP on port `17400` on a host with a public IP.
 
-You can also use commands directly:
+1. Build the server and create a room in a new state directory.
 
-```sh
-./tonnet-messenger identity set-name "Alice"
-./tonnet-messenger room join community.ton
-./tonnet-messenger room send community.ton "Hello"
-./tonnet-messenger room history community.ton
-./tonnet-messenger room pending community.ton
-./tonnet-messenger room retry community.ton EVENT_ID
-./tonnet-messenger dm send community.ton RECIPIENT_KEY "Hi"
-```
+   ```sh
+   go build -o tonnet-messenger-server ./cmd/tonnet-messenger-server
+   ./tonnet-messenger-server room create --state ./room-state --name "My room"
+   ```
 
-Applications can connect to the client through JSON-RPC:
+2. Start the server. Replace `ROOM_KEY` with the public key printed on the `✓ room` line and `PUBLIC_IP` with your host’s public IP.
 
-```sh
-./tonnet-messenger run --stdio
-```
+   ```sh
+   ./tonnet-messenger-server serve --state ./room-state --sequencer ROOM_KEY \
+     --advertise PUBLIC_IP:17400
+   ```
 
-For an isolated local test, start the server with `--local` and connect the
-client with `--direct IP:PORT --direct-key NODE_PUBLIC_KEY`. The room's JSON
-output includes `node_key`.
+3. Share the public room key with anyone you want to invite. Keep `./room-state` private and reuse it when restarting: it contains the room’s keys and history.
 
-## Server
+Add `--dm` to `serve` if you also want to run a free relay for encrypted direct messages.
 
-Create a room, then start its server. The state directory must not already exist when creating the room.
+## Reference
 
-```sh
-./tonnet-messenger-server room create --state ./room --name "My community"
-./tonnet-messenger-server serve --state ./room --advertise PUBLIC_IP:17400
-```
-
-Replace `PUBLIC_IP` with the server's public IP and open UDP port 17400.
-
-To link a `.ton` or `.t.me` domain to the room:
-
-```sh
-./tonnet-messenger-server room link-domain community.ton --state ./room
-```
-
-A relay serves a verified copy of an existing room's history. To run one on another host:
-
-```sh
-./tonnet-messenger-server relay --state ./relay --room ROOM_KEY --advertise PUBLIC_IP:17400
-```
-
-Use `--help` on any command for its options.
-
-## License
-
-[MIT](LICENSE) © Digital Resistance
+[Protocol specification](PROTOCOL.md) | [MIT license](LICENSE)

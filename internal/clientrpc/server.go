@@ -14,6 +14,7 @@ import (
 
 	"github.com/TONresistor/tonnet-messenger/internal/client"
 	"github.com/TONresistor/tonnet-messenger/internal/community"
+	"github.com/TONresistor/tonnet-messenger/internal/roomnet"
 )
 
 const maxLineBytes = 64 * 1024
@@ -235,7 +236,7 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 	switch method {
 	case "client.info":
 		return map[string]any{
-			"version": s.Version, "protocol": "0.4.0", "transport": "stdio-jsonrpc",
+			"version": s.Version, "protocol": "0.5.0", "transport": "stdio-jsonrpc",
 			"room_transport": "ton-quic", "identity": s.Client.Identity(),
 		}, nil
 	case "identity.get":
@@ -452,7 +453,7 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 			return mutation(ctx, s.Client, p.Room, community.EventPin{MessageID: id})
 		}
 		return mutation(ctx, s.Client, p.Room, community.EventUnpin{MessageID: id})
-	case "room.grantModerator", "room.revokeModerator":
+	case "room.grantModerator", "room.revokeModerator", "room.ban", "room.unban":
 		var p struct {
 			Room        string `json:"room"`
 			IdentityKey string `json:"identity_key"`
@@ -464,20 +465,25 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		if err != nil {
 			return fail(err)
 		}
+		if method == "room.ban" {
+			return mutation(ctx, s.Client, p.Room, community.EventBanV1{SubjectKey: key})
+		}
+		if method == "room.unban" {
+			return mutation(ctx, s.Client, p.Room, community.EventUnbanV1{SubjectKey: key})
+		}
 		if method == "room.grantModerator" {
 			return mutation(ctx, s.Client, p.Room, community.EventModeratorGrant{SubjectKey: key})
 		}
 		return mutation(ctx, s.Client, p.Room, community.EventModeratorRevoke{SubjectKey: key})
 	case "dm.send":
 		var p struct {
-			Room      string `json:"room"`
 			Recipient string `json:"recipient"`
 			Text      string `json:"text"`
 		}
 		if e := params(&p); e != nil {
 			return nil, e
 		}
-		value, err := s.Client.SendDM(ctx, p.Room, p.Recipient, p.Text)
+		value, err := s.Client.SendDM(ctx, p.Recipient, p.Text)
 		if err != nil {
 			return fail(err)
 		}
@@ -531,14 +537,23 @@ func classify(err error) *rpcError {
 	numeric := -32000
 	message := err.Error()
 	var rejected *client.RejectedError
-	if errors.As(err, &rejected) {
-		if rejected.Code < community.RejectMalformedRequest || rejected.Code > community.RejectInvalidIdentityDomain {
+	var overlay *roomnet.OverlayRejection
+	if errors.As(err, &overlay) {
+		if errors.Is(err, roomnet.ErrMalformedAnswer) {
+			return &rpcError{Code: -32034, Message: message, Data: map[string]any{"code": "PROTOCOL_ERROR"}}
+		}
+		rejected = &client.RejectedError{Code: overlay.Code, Message: overlay.Message}
+	}
+	if rejected != nil || errors.As(err, &rejected) {
+		if rejected.Code < community.RejectMalformedRequest || rejected.Code > community.RejectOverlayNotServed {
 			return &rpcError{Code: -32034, Message: message, Data: map[string]any{"code": "PROTOCOL_ERROR"}}
 		}
 		numeric = -32010 - int(rejected.Code)
 		switch rejected.Code {
-		case community.RejectPermissionDenied:
+		case community.RejectPermissionDenied, community.RejectInboxAuthenticationFailed:
 			code = "PERMISSION_DENIED"
+		case community.RejectOverlayNotServed:
+			code = "ROOM_UNAVAILABLE"
 		case community.RejectSequencerUnavailable:
 			code = "SEQUENCER_UNAVAILABLE"
 		case community.RejectInvalidIdentityDomain:
@@ -547,11 +562,15 @@ func classify(err error) *rpcError {
 			code = "UNKNOWN_MESSAGE"
 		case community.RejectRoleConflict:
 			code = "ROLE_CONFLICT"
-		case community.RejectLimitExceeded:
+		case community.RejectLimitExceeded, community.RejectRelayFullOrQuotaExceeded, community.RejectInsufficientPrepaidBalance:
 			code = "LIMIT_EXCEEDED"
 		default:
 			code = "ROOM_REJECTED"
 		}
+	} else if errors.Is(err, client.ErrDMUnavailable) {
+		code, numeric = "ROOM_UNAVAILABLE", -32003
+	} else if errors.Is(err, client.ErrProtocol) {
+		code, numeric = "PROTOCOL_ERROR", -32034
 	} else if errors.Is(err, client.ErrSequencerUnavailable) {
 		code, numeric = "SEQUENCER_UNAVAILABLE", -32030
 	} else if errors.Is(err, client.ErrSequencerClockSkew) {
