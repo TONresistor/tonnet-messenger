@@ -318,7 +318,11 @@ func (p *Peer) Close() error {
 	if p == nil || p.raw == nil {
 		return nil
 	}
-	return p.raw.Close()
+	err := p.raw.Close()
+	// The raw peer dispatches disconnect callbacks asynchronously. Callers
+	// must be able to observe a local closure as soon as Close returns.
+	p.closeOnce.Do(func() { close(p.done) })
+	return err
 }
 
 func decodeAny(raw []byte) (any, error) {
