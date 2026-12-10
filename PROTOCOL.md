@@ -1,69 +1,29 @@
 # Tonnet Messenger Protocol
 
-**Version:** 0.5.0
+**Version 0.5.0**
 
-This document specifies the room protocol, relay DM service, payment rules and
-standalone client API. For installation and commands, see
-[README.md](README.md). Software releases and wire protocol versions are
-separate identifiers.
+Tonnet Messenger carries public room messages and encrypted direct messages over TON QUIC. Each room has one sequencer that signs its history. Direct messages go through relays that hold them for the recipient. Messages stay off-chain.
 
-[Scope](#1-scope-roles-and-conventions),
-[Identity](#2-identifiers-and-cryptographic-conventions),
-[Transport and discovery](#3-transport-capabilities-and-discovery),
-[Rooms](#4-rooms), [DMs](#5-direct-messages), [Payments](#6-payments),
-[Client API](#7-reference-client-api), [Limits and errors](#8-limits-and-errors),
-[TL schema](#9-tl-schema), [Security](#10-security-assumptions-and-exclusions)
+The wire schema is in [protocol.tl](protocol.tl).
 
-## 1. Scope, roles and conventions
+[Roles and keys](#1-roles-and-keys) / [Discovery and transport](#2-discovery-and-transport) / [Rooms](#3-rooms) / [Direct messages](#4-direct-messages) / [Payments](#5-payments) / [Wire limits and errors](#6-wire-limits-and-errors) / [Security](#7-security) / [TL encoding](#8-tl-encoding) / [Reference-client API](#9-reference-client-api)
 
-### Reading this specification
+## 1. Roles and keys
 
-Requirements apply to the actor named in each rule: sequencer, room replica,
-relay or client. [§7](#7-reference-client-api) specifies the reference-client
-API contract; independent wire implementations need not use that API or Go.
-Examples and explicitly non-normative notes explain the rules without adding
-requirements.
+| Role | Key and responsibility |
+| --- | --- |
+| Sequencer | Holds the room key and sequencer node key for each of its rooms. Validates, orders, signs and stores room events. |
+| Room replica | Uses its own node key to serve verified history and forward unchanged room traffic. Room service is always free. |
+| DM relay | Uses its node key to advertise service, store encrypted messages for many inboxes and sign receipts. A relay selling paid tiers also holds a TON Payment Network key. |
+| Client | Holds its user identity key, connects outbound, verifies room history, and sends and receives messages. It MUST NOT publish itself as a room node. |
 
-The uppercase terms MUST, MUST NOT, SHOULD and MAY have the meanings defined
-in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.html) and
-[RFC 8174](https://www.rfc-editor.org/rfc/rfc8174.html). Requirements also occur
-in ordinary prescriptive prose; the absence of an uppercase keyword does not
-make a rule optional.
+A node can enable several roles. Only a room’s sequencer can append events or sign room state. If it goes offline, writes stop and replicas can still serve signed history. There is no sequencer handover.
 
-### Roles
+### Conventions
 
-Version 0.5 provides persistent public rooms, verified history, moderation, TON
-DNS aliases, and encrypted direct messages delivered through relays.
+MUST, MUST NOT, SHOULD and MAY have their [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.html) and [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174.html) meanings. Instructions in ordinary prose also specify required behavior. Examples and explicitly non-normative notes add no requirements. The [reference-client API](#9-reference-client-api) applies only to that client. Other implementations may use any language or API.
 
-There is one node program. Each role is switched on or off in its configuration;
-one node may hold several roles at once. A relay offers services, each switched
-on in its configuration, and each service is free (tier 0) or paid
-([§6](#6-payments)).
-
-| Role | Responsibility | Authority |
-| --- | --- | --- |
-| Sequencer | Validate, order, sign and persist the mutations of its own rooms | Holds the room key and sequencer key of each of its rooms |
-| Room replica | Replicate the verified history of a room, serve reads and forward unchanged room traffic. Never paid; carries no DMs | Holds only its own node key |
-| Relay | Offer the DM service, free (tier 0) or paid under its own limits: store encrypted DMs for any recipient until ack or expiry, and push them to the recipient while it is connected. The relay role serves no room; sequencer and room replica roles carry no DMs | Holds its own node key, plus a TON Payment Network key only if it sells paid tiers |
-| Client | Own a user identity, verify history, send and receive messages | Holds only its user key |
-
-A relay's default configuration enables the free DM service (non-normative).
-
-A room belongs to its sequencer and has exactly one. If the sequencer
-disappears, the room is gone: it accepts no new events and there is no handover.
-Its signed history stays verifiable wherever room replicas still hold it. Room
-replicas and relays MUST NOT sequence events, rewrite history, sign room state
-or self-elect. Clients only connect outbound and MUST NOT publish themselves as
-room nodes. Relays are shared: one relay serves many inboxes, sets its own
-limits and MAY refuse any request when full, including paid ones.
-
-Incompatible changes to serialization, signatures, identifiers, authorization or
-event semantics require a new protocol version. Changing the required room
-transport after publication also requires a new version; optional transport
-profiles may preserve the version only when canonical objects and verification
-rules remain unchanged.
-
-## 2. Identifiers and cryptographic conventions
+The negotiated wire version is 0.5 (major 0, minor 5). Software releases have separate identifiers. Incompatible changes to serialization, signatures, identifiers, authorization, event semantics or the required room transport require a new protocol version. An optional transport profile may keep the version only if it preserves canonical objects and verification rules.
 
 ### Keys and identifiers
 
@@ -83,7 +43,7 @@ bytes. Textual keys and hashes use canonical unpadded base64url (43 characters).
 | `dm_id` | Hash of a boxed DM (`directMessageV3`), including its signature |
 
 Notation: `TL(x)` is boxed TON TL serialization; `H(x) = SHA-256(x)`; `||`
-concatenates bytes. The canonical declarations are in [§9](#9-tl-schema).
+concatenates bytes. See [protocol.tl](protocol.tl) for the declarations.
 
 ```text
 keyid(pub)     = H(TL(pub.ed25519{key=pub}))
@@ -97,43 +57,28 @@ rooms_overlay  = H(TL(pub.overlay{name="tonnet-public-rooms-v1"}))
 
 ### Signed room objects
 
-Genesis fixes the room key, sequencer key, creation time, initial metadata,
-write policy and initial admins. It is signed by the room key. Clients MUST pin
-genesis and reject a conflicting genesis for the same room.
+Genesis fixes the room key, sequencer key, creation time, initial metadata, write policy and admins. The client pins genesis and rejects any conflicting genesis for that room. Genesis, room state and commits carry a room-key signature over `H(TL(the corresponding .toSign object))`.
 
-`genesis_hash = H(TL(roomGenesisV2))` and `commit_hash =
-H(TL(committedEventV2))`, including their signatures. Creation and commit times
-must be positive Unix seconds. A genesis more than 300 seconds in the future is
-rejected; historical proposal timestamps are not compared with the current
-clock.
+| Object | Binding |
+| --- | --- |
+| Genesis | `genesis_hash = H(TL(roomGenesisV2))`, including the signature. Initial signed state references this hash. |
+| Commit | `commit_hash = H(TL(committedEventV2))`, including the signature. The signed commit binds the proposal hash. The first commit’s previous hash is 32 zero bytes. |
+| Room state | Binds the revision sequence number and hash. |
 
-Genesis, room state and commits are signed with `room_key` over `H(TL(the
-corresponding .toSign object))`. Commits bind the proposal hash; room state
-binds a revision sequence and hash. The first commit's previous hash is 32 zero
-bytes; the initial state references the genesis hash.
+Creation and commit times are positive Unix seconds. Reject a genesis more than 300 seconds in the future. Historical proposal timestamps are independent of the current clock.
 
-### Identity lifecycle
+## 2. Discovery and transport
 
-Resetting a user identity creates a new principal: roles do not transfer and the
-domain association is cleared. The reference client preserves the local display
-name and public-room cache, then reconnects using the new key.
-
-## 3. Transport, capabilities and discovery
-
-### Room-node discovery
-
-Every overlay-scoped query is wrapped in `overlayQueryV1` ([Connection
-profile](#connection-profile)). To join a room:
+### Join a room
 
 1. Resolve the room alias, if supplied, through [TON DNS](#ton-dns).
-2. Derive its overlay ID and discover room nodes through TON DHT.
-3. Select a reachable `adnl.address.quic` endpoint.
-4. Authenticate the endpoint and fetch genesis, state and canonical history.
-5. Verify the history and its derived state before exposing the room.
+2. Derive the room overlay ID and discover nodes through TON DHT.
+3. Select a reachable `adnl.address.quic` endpoint and authenticate it.
+4. Fetch genesis, signed state and canonical history. Verify the history and derived state before exposing the room.
 
-A known node ADNL ID may be used as a discovery hint. It MUST NOT replace
-verification against the room key. Ephemeral ADNL keys may be used for DHT
-access; classic ADNL MUST NOT carry Messenger room traffic.
+A known node ADNL ID is a discovery hint. Always verify the room against its key. Ephemeral ADNL keys may access the DHT.
+
+### Find peers
 
 Nodes publish `overlay.nodes` under `dht.key{id=overlay_id, name="nodes",
 idx=0}`, with `pub.overlay{name=room_key}` and `dht.updateRule.overlayNodes`.
@@ -144,45 +89,22 @@ Verify these signatures and overlay IDs before resolving node addresses through
 the signed ADNL `address` record. The reference implementation accepts node
 versions at most ten minutes old or sixty seconds in the future.
 
-After this seed, nodes exchange signed `overlay.node` lists with
-`overlay.getRandomPeers`. An answer carries the node itself and at most seven
-more peers; at most 16 advertised nodes are considered. A TON DHT value is
-capped at 768 bytes, so an `overlay.nodes` record holds only about five nodes:
-the DHT seeds discovery and MUST NOT be treated as the membership list.
-`getRandomPeers` is overlay-scoped and wrapped in `overlayQueryV1`.
+After the DHT lookup, exchange signed `overlay.node` lists with `overlay.getRandomPeers`. Each answer includes the responding node and at most seven others. Consider at most 16 advertised nodes. The 768-byte DHT value holds about five nodes and supplies an initial set of peers, not a complete membership list.
 
 ### Global overlays
 
-Each room overlay contains its sequencer and room replicas. Two global overlays
-use the same discovery process: a DHT seed followed by `getRandomPeers`.
+The room overlay contains its sequencer and replicas. The two global overlays use the same DHT lookup and peer exchange.
 
-| Overlay | Members | Content served |
+| Overlay | Publishers | What peers can fetch |
 | --- | --- | --- |
-| `relays` | Every relay | Its own signed `tonnet.relayCardV1` |
-| `public-rooms` | Sequencers | Signed `tonnet.roomCardV1` objects |
+| `relays` | Every relay | Its own signed `relayCardV1`, via `getRelayCardV1`. |
+| `public-rooms` | Sequencers | Fresh, verified `roomCardV1` cards, including cards fetched from neighbours, via `getRoomCardsV1`. |
 
-A relay card binds the relay key to its QUIC address list, services and offers;
-it is signed by the relay key. A room card binds the room key to its sequencer
-key, optional `.ton` alias, name and description; it is signed by the room key.
-Clients MUST verify the signature, and for a card alias, that `msg_room`
-resolves to the room key ([TON DNS](#ton-dns)); otherwise the alias is ignored. A
-card is an advertisement, not a guarantee of service or honesty.
+`getRoomCardsV1.limit` uses the query-page limit. Members publish their signed overlay node under the overlay’s DHT key and exchange peers. Other nodes pull the cards.
 
-Card freshness and publication follow these rules:
+A relay signs its card with its node key, binding its QUIC addresses, services and offers. A sequencer signs each room card with its room key, binding the sequencer key, optional `.ton` alias, name and description. Verify the signature. Show the alias only if its `msg_room` record resolves to the room key.
 
-- `version` is the Unix time at which the owner signed the card. A card is
-  accepted only if `version` is at most 600 seconds old and at most 60 seconds
-  in the future; otherwise it is dropped. For the same key, a higher `version`
-  replaces a lower one.
-- The owner (relay key for a relay card, room key for a room card) re-signs
-  with a fresh `version` every 5 minutes. A card that stops being refreshed simply expires after 600 seconds.
-- Publication is pull, not push. A relay joins `relays`, and a sequencer joins
-  `public-rooms`: it stores
-  its signed overlay node in the DHT under that overlay's key, then exchanges
-  peers with `getRandomPeers`. Members answer `getRelayCardV1` with their own
-  card. Sequencers answer `getRoomCardsV1` with the
-  fresh cards they hold (their own and those pulled from neighbours), after
-  verifying each one.
+The owner re-signs its card every five minutes. Accept a signed Unix-second `version` at most 600 seconds old and at most 60 seconds in the future. For the same key, a higher version replaces a lower one.
 
 ### Service bits
 
@@ -199,25 +121,6 @@ set. Nodes send bit 1 as 0 in capability `flags`; receivers ignore that bit in
 `flags`. Offer masks and payment-key requirements are specified in
 [Offers and tier selection](#offers-and-tier-selection).
 
-### Capabilities
-
-Wire protocol version and software release are separate. Every node answers
-the bare `tonnet.getCapabilities` query with `version_major`, `version_minor`
-and `flags`. The wire version is 0.5, represented by major 0 and minor 5;
-`client.info` reports it as `"0.5.0"`. The flags use the [service
-bits](#service-bits). Every node accepts `tonnet.overlayQueryV1`. A
-capabilities query is never rate-limited by resetting its stream. Clients use
-only peers whose version is at least 0.5 and at least the version required by
-the request.
-
-Cache the answer per peer and probe again on each new connection. Before a valid
-answer arrives, version and flags are zero. A query the node cannot decode
-causes a stream reset. After a reset, retry the probe once on a fresh stream. A
-second reset makes the peer incompatible and unused until a probe on a later
-connection succeeds; remove such a relay from the client's relay set. Resets are
-not scored. A relay probe timeout or malformed answer adds 1 to its
-unreliability ([Relay scoring](#relay-scoring)).
-
 ### Connection profile
 
 | Property | Required value |
@@ -225,39 +128,29 @@ unreliability ([Relay scoring](#relay-scoring)).
 | Transport | QUIC v1, ALPN `ton` |
 | Authentication | TLS 1.3 raw public keys (RFC 7250), mutual Ed25519 |
 | Framing | Native TON `quic.query`, `quic.answer`, `quic.message` |
-| Endpoint identity | Hash of the peer public key equals the expected ADNL ID |
+| Endpoint identity | `keyid(peer_public_key) == expected_adnl_id` |
 
-TON SNI is `<first 32 hex characters>.<last 32 hex characters>.adnl`, using
-the expected node ADNL ID. Each stream carries one boxed request; a query's
-boxed answer uses the same stream. FIN terminates the object. A message has no
-application response. There is no additional length prefix, query ID or TON
-`overlay.query`/`overlay.message` envelope around the Messenger payload;
-overlay selection uses `tonnet.overlayQueryV1{overlay, tier, query}` for every
-overlay-scoped query, including `getRandomPeers`, room reads and submissions.
-The `overlay` is its ID ([§2](#2-identifiers-and-cryptographic-conventions));
-`tier` MUST be 0. The result is the inner answer or
-`tonnet.overlayRejectedV1{code, message}` with code 1 or 19. Only the outer
-query is wrapped: read-only subqueries inside `batchV2` remain unwrapped.
-Inbox, card, capability, payment and time (`tonnet.getTime`) queries are bare,
-not overlay-scoped.
+Use TON SNI `<first 32 hex characters>.<last 32 hex characters>.adnl` from the expected node ADNL ID. Reject wrong-key endpoints. Clients MUST NOT downgrade room traffic to classic ADNL. TON QUIC uses no HTTP/3, application hello or device binding.
 
-An unwrapped overlay-scoped query causes a stream reset. For a wrapped query,
-the node performs these checks in order:
+The overlay field is the ID derived for the target overlay. Each stream carries one boxed request. A query gets its boxed answer on the same stream. A message has no application response. FIN ends the object. There is no additional length prefix, query ID or TON `overlay.query` / `overlay.message` envelope.
 
-1. If it does not serve the overlay, answer code 19. Clients then try another
-   node for that overlay.
-2. If `tier` is non-zero, answer code 1.
-3. Process the inner query.
+| Request | Encoding |
+| --- | --- |
+| Room reads, submissions and `getRandomPeers` in any overlay | Wrap in `tonnet.overlayQueryV1{overlay, tier=0, query}`. |
+| `batchV2` | Wrap the outer query only. Its read-only subqueries are unwrapped. |
+| Inbox, card, capability, payment and `getTime` queries | Send bare. A DM deposit carries its own offer tier. |
 
-Code 2 denotes a definitive wrong-room proposal rejection and is not used for
-this availability failure.
+Reset the stream for an unwrapped overlay-scoped query. For a wrapped query, check in this order:
 
-A generic TON node does not implement the application-specific `tonnet.*`
-objects.
+1. **Overlay.** If the node does not serve it, return `overlayRejectedV1` with code 19. The client tries another node. Code 2 is reserved for a wrong-room proposal.
+2. **Tier.** If non-zero, return `overlayRejectedV1` with code 1.
+3. **Inner query.** Process it and return its answer.
 
-This is TON QUIC, not HTTP/3. There is no application-level hello or device
-binding. Clients MUST reject wrong-key endpoints and MUST NOT downgrade to
-classic ADNL when QUIC fails.
+### Capabilities
+
+Every node accepts `overlayQueryV1` and answers bare `tonnet.getCapabilities` with `version_major`, `version_minor` and [service flags](#service-bits). Never rate-limit this probe by resetting the stream. Use peers supporting at least 0.5 and the version required by the request.
+
+Probe on each new connection. Until a valid answer arrives, version and flags are zero. An undecodable query causes a stream reset. After one reset, retry once on a fresh stream. After two, stop using that peer until a later connection probes successfully and remove it from the relay set. Resets do not affect its score. A relay timeout or malformed answer adds 1 to unreliability.
 
 ### TON DNS
 
@@ -286,20 +179,27 @@ When a proposal includes `author_domain`, it MUST be lowercase and the sequencer
 MUST resolve `msg_id` to exactly `author_key` before committing. Positive
 results may be cached for five minutes. Invalid or unavailable claims are
 rejected; later DNS changes do not rewrite history or transfer roles. DMs
-resolve and re-check `msg_id` on both ends ([§5](#5-direct-messages)).
+resolve and re-check `msg_id` on both ends ([direct messages](#4-direct-messages)).
 
-Domain-link helpers prepare a transaction to the domain NFT contract. Only its
-owner's wallet authorizes that transaction. The client confirms the association
-by resolving the published record, not by trusting a QR scan. For collectible
-`.t.me` usernames, helpers check `get_telemint_auction_config` and refuse to
-prepare a transaction while a sale or auction remains unsettled. This check is a
-snapshot; listing state can change before wallet approval.
+A domain-link helper prepares a transaction to the domain NFT contract. Only the owner’s wallet authorizes it. Confirm the association by resolving the published record. For a collectible `.t.me` username, check `get_telemint_auction_config` and refuse to prepare a transaction during an unsettled sale or auction. Listing state can change before wallet approval.
 
-Resolver trust assumptions are described in [§10](#dns-resolver-trust).
+## 3. Rooms
 
-## 4. Rooms
+### Membership and forwarding
 
-### Proposal and commit
+For a directly connected client, the author key MUST equal the authenticated
+peer key. A verified room replica may forward the original signed proposal. A
+member sends its proposal to the sequencer directly or through a room replica.
+The sequencer broadcasts each commit to its room node peers and client members;
+room replicas forward and retain verified commits for later readers. A client
+connection becomes a member on its first room query other than `getRandomPeers`
+and `getTime`, after selection of an overlay the node serves and before
+processing the room query. Membership is scoped to each room; a node delivers a
+room's commits only to that room's members.
+
+A room-only node closes a member connection after 150 seconds without a room query and any other client connection 30 seconds after opening. For a node also serving DMs, use the [shared connection rules](#relay-connections). Membership lasts until the connection closes. The client sends no keepalive. On reconnection it resumes from its room cursor and fetches and subscribes to inboxes again.
+
+### Submit a proposal
 
 An author signs a typed proposal containing the room, identity, optional name
 and domain, random nonce, timestamp and event body:
@@ -313,165 +213,25 @@ proposal_digest = H(TL(eventProposalV2.toSign{
 author_signature = Ed25519(identity_private_key, proposal_digest)
 ```
 
-For a directly connected client, the author key MUST equal the authenticated
-peer key. A verified room replica may forward the original signed proposal. A
-member sends its proposal to the sequencer directly or through a room replica.
-The sequencer broadcasts each commit to its room node peers and client members;
-room replicas forward and retain verified commits for later readers. A client
-connection becomes a member on its first room query other than `getRandomPeers`
-and `getTime`, after selection of an overlay the node serves and before
-processing the room query. Membership is scoped to each room; a node delivers a
-room's commits only to that room's members.
+The sequencer checks for an exact proposal already in durable history **first**. Return its existing commit, without allocating a sequence number or rechecking time, DNS or permission. For a new proposal:
 
-On a room-only node, a member connection closes after 150 seconds without a room
-query, and any other client connection closes 30 seconds after opening. On a
-node also running DM service, the relay rule covers the whole connection ([Relay
-connections](#relay-connections)): 150 seconds for a room member or inbox
-subscriber, measured from activity of any kind, room or DM, and no idle closure
-while a request is in flight. A member stays a member until its connection
-closes. The client sends no keepalive: it reconnects, resumes room reads from
-its cursor, and fetches and subscribes to inboxes again.
-
-First, the sequencer MUST return the existing commit for an exact proposal
-already in durable history. Current timestamp, DNS and permission checks do not
-apply to this duplicate. For a new proposal, the sequencer MUST, in order:
-
-1. Verify the room, signature, timestamp and domain claim.
-2. Reject a reused author nonce within the retention window.
-3. Verify authorization.
+1. Verify the room, signature, [live timestamp](#room-time) and domain claim.
+2. Reject a reused author nonce within its retention window.
+3. Check [authorization](#authorization).
 4. Allocate the next `seqno` and link the previous commit hash.
-5. Sign the commit and persist its event, projection, nonce and head atomically.
+5. Sign and atomically persist the event, projection, nonce and head.
 6. Return and broadcast the durable commit.
 
-Repeating the exact proposal MUST return the existing commit without consuming
-another sequence number. Live timestamp checks MUST NOT be reapplied to history.
+For both `submitAcceptedV2` and `submitDuplicateV2`, clients and forwarding replicas verify that the commit carries the submitted proposal ID. A different ID is a protocol error.
 
-Clients and forwarding room replicas MUST compare the returned commit's proposal
-ID with the submitted proposal ID before treating either `submitAcceptedV2` or
-`submitDuplicateV2` as success. A valid commit for another proposal is a
-protocol error, not a successful submission.
+### Room time
 
 `committed_at` is the sequencer's clock. The sequencer MUST sign `committed_at =
 max(now, previous committed_at)`, allowing equal timestamps. Readers require
 positive commit times but MUST NOT reject a historical commit merely because its
 `committed_at` is lower than its predecessor's.
 
-### Authorization
-
-The holder of `room_key` is the non-delegated owner.
-
-| Event | Authorized authors |
-| --- | --- |
-| Message | Everyone when `anyone_can_write=true`; otherwise owner and admins |
-| Metadata / write policy | Owner and admins |
-| Pin / unpin | Owner, admins and moderators |
-| Grant / revoke moderator | Owner and admins |
-| Grant / revoke admin | Owner only |
-| Ban / unban | Owner and admins; banning an admin is owner only |
-
-Roles target identity public keys. Admins, moderators and pins MUST be unique
-and canonically sorted in signed state.
-
-The admin list is signed by the room key. A domain owner's wallet only publishes
-`msg_room` on-chain, binding the alias to the room key; it does not sign
-off-chain room data.
-
-**Bans.** `tonnet.eventBanV1{subject_key}` and
-`tonnet.eventUnbanV1{subject_key}` are signed, state-changing events in the hash
-chain. They update the sorted `banned` list in `tonnet.roomStateV3`. Room
-replicas fetch updated signed state after a ban or unban, as after other
-state-changing events. Exact duplicates and nonce checks retain their stated
-precedence; authorization rejects a new proposal from a banned identity with
-code 6.
-
-An admin may ban a non-admin identity; only the owner may ban an admin. An admin
-banning itself therefore receives code 6. A ban removes all roles held by its
-subject. Banning the owner, including self-ban, banning an already banned
-identity, or unbanning an absent one receives code 8. The banned list is capped
-at 256 keys; exceeding it receives code 9. For anti-abuse, a sequencer MAY
-temporarily reject a source without an event (code 9); this is not a ban or
-verified state.
-
-Sequencers sign only `roomStateV3` as current room state. Clients and room
-replicas accept only that constructor for current state. A peer-supplied
-`roomStateV2` is malformed and produces `PROTOCOL_ERROR` at the client API.
-
-### Durable room state
-
-One node key and store serve all configured rooms and inboxes. Local schema
-migration preserves room genesis, signed state, head, events, messages, pins,
-roles, nonces and node identity. Sequencer startup also preserves its room key
-and genesis; genesis pins the sequencer key.
-
-If locally stored current state is `roomStateV2`, its sequencer re-signs it as
-`roomStateV3` with the same revision and fields and an empty banned list. This
-conversion is checked on every startup. It occurs in the schema-migration
-transaction where possible; otherwise a later startup repairs an interruption
-between migration and conversion. A room replica is not ready until it has
-synced verified V3 state. Clients replace cached V2 state with verified V3 state
-even at the same revision. V2 decoding is for local store migration only, not
-peer state exchange.
-
-### State ordering and event constraints
-
-Keys are sorted lexicographically by their raw bytes; pins are sorted
-numerically. Initial admins follow the same key ordering. The owner cannot
-receive or lose a delegated role. Granting an existing role, revoking an absent
-role or pinning an already-pinned message is rejected. Admin and moderator are
-independent roles: an identity may hold both. Pins reference existing messages;
-unpinning requires the message to be pinned. Room names are nonempty and contain
-no control characters; descriptions cannot contain NUL. All text is valid UTF-8.
-
-### Verification and replication
-
-Clients and room replicas MUST verify genesis, proposal and commit signatures,
-contiguous sequence numbers, previous hashes and authorized state transitions. A
-valid signature alone is insufficient. Gaps MUST be repaired before later events
-are accepted; submit responses and broadcasts use the same deduplication and
-verification rules.
-
-| Read | Result order |
-| --- | --- |
-| `getEvents(after_seqno)` | Later canonical events, ascending |
-| `getMessagesRecent` | Latest messages, in display order |
-| `getMessagesBefore(message_id)` | Earlier messages, in display order |
-| `batch` | Read-only subqueries and their answers, in request order |
-
-Limits are defined once in [§8](#8-limits-and-errors). A batch item exceeding
-the remaining answer budget receives code 9 without invalidating earlier items.
-All subsequent batch items also receive code 9. Successful items use code 0 and
-contain the boxed read result; failed items contain no result data.
-
-Room replicas MUST persist only verified canonical data. A room replica syncs
-first from a healthy node peer of the room, replica or sequencer, then from the
-sequencer. `ready=true` requires its signed state to cover the latest
-state-changing commit. A room replica may serve verified reads while the
-sequencer is unavailable; it MUST NOT invent a write result.
-
-`RoomState` is signed; `RoomStats` is not. Presence, node role and readiness
-MUST remain separate from verified state. The client's exposed `latest_seqno`
-comes from its locally verified event chain.
-
-### Broadcasts and time
-
-Canonical events are carried in `tonnet.broadcast` wrappers with `flags=0` and
-`overlay.emptyCertificate`, signed by the room key. DMs are not room broadcasts
-([§5](#5-direct-messages)).
-
-```text
-broadcast_id = H(TL(tonnet.broadcast.id{
-                 src=keyid(source_key), data_hash=H(data), flags
-               }))
-signature    = Ed25519(source_private_key,
-                      TL(tonnet.broadcast.toSign{hash=broadcast_id, date}))
-```
-
-The wrapper signature and live freshness MUST be verified independently of the
-inner payload. Nodes deduplicate broadcasts and forward them unchanged.
-
-The sequencer is the only timestamp authority of its room. Each commit carries
-the sequencer's time in `committed_at` ([§4](#4-rooms)). The
-sequencer rejects with code 3 a proposal whose timestamp differs from its local
+Only the sequencer supplies room time. It rejects with code 3 a proposal whose timestamp differs from its local
 clock by more than 300 seconds. The time of a room replica or relay MUST NOT be
 used for any room timestamp.
 
@@ -488,26 +248,111 @@ replica stamps the proposal with its own clock; the sequencer's ±300-second
 check is then the only freshness bound. Writes fail with `SEQUENCER_UNAVAILABLE`
 only when the sequencer cannot be reached directly or through a room replica.
 
-Broadcast freshness uses the receiver's local clock, not proposal-time
-calibration. A DM's `created_at` is checked only by the clock of the relay that
-takes the deposit ([§5](#5-direct-messages)).
+### Authorization
 
-## 5. Direct messages
+The holder of `room_key` is the non-delegated owner.
 
-DMs are signed and end-to-end encrypted, but non-canonical: they have no
-canonical sequence number or read acknowledgement. Every DM is deposited on
-relays providing the DM service. They hold it in the recipient's inbox until ack
-or expiry and push it to a connected recipient. Room nodes do not carry DMs
-through room overlays ([Room nodes](#dm-room-nodes)).
+| Event | Authorized authors |
+| --- | --- |
+| Message | Everyone when `anyone_can_write=true`; otherwise owner and admins |
+| Metadata / write policy | Owner and admins |
+| Pin / unpin | Owner, admins and moderators |
+| Grant / revoke moderator | Owner and admins |
+| Grant / revoke admin | Owner only |
+| Ban / unban | Owner and admins; banning an admin is owner only |
 
-A DM is a single-layer envelope: relays see the sender key, the recipient inbox,
-sizes and times, but not the plaintext. Hiding the sender is out of scope.
-Routing metadata remains visible; forward secrecy is not provided.
+Roles target identity keys. Only the room key signs the admin list. A domain owner’s wallet can publish the room alias on-chain but has no authority to sign room data.
 
-### Encryption
+| Ban or unban condition | Result |
+| --- | --- |
+| Banned author submits a new proposal | Reject with code 6 at the authorization step. |
+| Admin tries to ban an admin, including itself | Reject with code 6. Only the owner may ban an admin. |
+| Attempt to ban the owner (including self-ban), ban an already banned key or unban an absent key | Reject with code 8. |
+| Ban would exceed 256 banned identities | Reject with code 9. |
+| Valid ban | Remove all the subject’s roles and add its key to the banned list. |
+| Valid unban | Remove the key from the banned list. |
 
-The encryption key and direction-bound AAD are independent of
-any room:
+`eventBanV1` and `eventUnbanV1` are signed, state-changing events. Replicas fetch updated signed state after either event, as for other state changes. A sequencer may temporarily reject a source with code 9 for abuse control without recording a ban.
+
+### Current room state
+
+Sequencers sign only `roomStateV3` as current state. Clients and replicas accept only V3 from peers. Peer-supplied V2 is malformed and produces `PROTOCOL_ERROR` at the client API.
+
+Admin, moderator, ban and pin lists are unique. Sort keys lexicographically by raw bytes, including initial admins. Sort pins numerically. The owner cannot gain or lose a delegated role. Admin and moderator are independent roles. Reject grants of an existing role, revocations of an absent role, duplicate pins and unpins of an unpinned message. Pins must reference existing messages.
+
+All text is valid UTF-8. Room names are nonempty and contain no control characters. Descriptions cannot contain NUL.
+
+### Verify and replicate
+
+Clients and room replicas MUST verify genesis, proposal and commit signatures,
+contiguous sequence numbers, previous hashes and authorized state transitions. A
+valid signature alone is insufficient. Gaps MUST be repaired before later events
+are accepted; submit responses and broadcasts use the same deduplication and
+verification rules. Replay the verified history and compare the signed
+room state with the state derived at its revision. Reject a mismatch.
+
+| Read | Result order |
+| --- | --- |
+| `getEvents(after_seqno)` | Later canonical events, ascending |
+| `getMessagesRecent` | Latest messages, in display order |
+| `getMessagesBefore(message_id)` | Earlier messages, in display order |
+| `batch` | Read-only subqueries and their answers, in request order |
+
+Read limits are listed in [wire limits and errors](#6-wire-limits-and-errors). A batch item exceeding
+the remaining answer budget receives code 9 without invalidating earlier items.
+All subsequent batch items also receive code 9. Successful items use code 0 and
+contain the boxed read result; failed items contain no result data.
+
+Room replicas MUST persist only verified canonical data. A room replica syncs
+first from a healthy node peer of the room, replica or sequencer, then from the
+sequencer. `ready=true` requires its signed state to cover the latest
+state-changing commit. A room replica may serve verified reads while the
+sequencer is unavailable; it MUST NOT invent a write result.
+
+`RoomState` is signed; `RoomStats` is not. Presence, node role and readiness
+MUST remain separate from verified state. The client's exposed `latest_seqno`
+comes from its locally verified event chain.
+
+### Broadcasts
+
+Canonical events are carried in `tonnet.broadcast` wrappers with `flags=0` and
+`overlay.emptyCertificate`, signed by the room key. DMs are not room broadcasts
+([direct messages](#4-direct-messages)).
+
+```text
+broadcast_id = H(TL(tonnet.broadcast.id{
+                 src=keyid(source_key), data_hash=H(data), flags
+               }))
+signature    = Ed25519(source_private_key,
+                      TL(tonnet.broadcast.toSign{hash=broadcast_id, date}))
+```
+
+The wrapper signature and live freshness MUST be verified independently of the
+inner payload. Nodes deduplicate broadcasts and forward them unchanged.
+
+Use the receiver’s local clock for broadcast freshness. Drop a broadcast without forwarding if its source is not a served room key or its data is not an accepted canonical room event. Dropping an unsupported payload or a broadcast from an unserved room carries no penalty. An invalid outer signature penalises the sending peer. Room overlays MUST NOT accept, store, forward or push DMs, including on a node that also offers the DM service.
+
+### Local store compatibility
+
+One node key and store serve all configured rooms and inboxes. Local schema
+migration preserves room genesis, signed state, head, events, messages, pins,
+roles, nonces and node identity. Sequencer startup also preserves its room key
+and genesis; genesis pins the sequencer key.
+
+If locally stored current state is `roomStateV2`, its sequencer re-signs it as
+`roomStateV3` with the same revision and fields and an empty banned list. This
+conversion is checked on every startup. It occurs in the schema-migration
+transaction where possible; otherwise a later startup repairs an interruption
+between migration and conversion. A room replica is not ready until it has
+synced verified V3 state. Clients replace cached V2 state with verified V3 state
+even at the same revision. V2 decoding is for local store migration only, not
+peer state exchange.
+
+## 4. Direct messages
+
+A DM is signed by its sender and encrypted end to end. It has no canonical sequence number or read acknowledgement. A relay stores the envelope for the recipient until acknowledgement or expiry and pushes new deposits over an active subscription. Relays see the sender key, recipient inbox, sizes and times. The envelope provides neither sender anonymity nor forward secrecy.
+
+### Encrypt and sign
 
 ```text
 secret = X25519(convert(identity_private_key), convert(recipient_public_key))
@@ -521,72 +366,14 @@ is cryptographically random. Ed25519 identities use the TON Ed25519-to-X25519
 mapping. Plaintext is valid UTF-8, at most 1400 bytes; the complete box is
 28–1428 bytes. Validate plaintext before encryption and after decryption.
 
-### Envelope
-
 `tonnet.directMessageV3{from_key, to_key, author_name,
 author_domain, created_at, expire_at, ciphertext, signature}`. The sender signs
 `H(TL(directMessageV3.toSign{...}))` with its identity key. `dm_id =
 H(TL(directMessageV3))`, including its signature. `author_domain` is an optional
 sender alias claim; empty when absent. Only the DM constructors declared in
-[§9](#9-tl-schema) are accepted.
+[protocol.tl](protocol.tl) are accepted.
 
-### Sending
-
-1. Resolve the recipient: a canonical key, or an alias through `msg_id`
-   ([TON DNS](#ton-dns)). Fail closed if resolution fails.
-2. Choose at most 5 DM relays ([Inbox rendezvous](#inbox-rendezvous))
-   whose cards accept the size: first those listed under the inbox DHT key,
-   then, only while fewer than 5 are chosen, one relay the sender already uses
-   (for its own inbox), if any, with the lowest unreliability, then the next
-   relays of the rendezvous ranking. After rejections the sender goes no
-   further down the ranking than the 5 top-ranked relays, the ones the
-   recipient tries.
-3. Encrypt, then build and sign the envelope. `created_at` is the sender's
-   local clock; `expire_at − created_at` MUST NOT exceed the smallest
-   `retention_seconds` among the chosen relays' offers. Retention is counted
-   from `created_at`.
-4. Send `tonnet.inboxDepositV1{message, tier}` to each chosen relay over TON
-   QUIC, with the sender's identity key as the QUIC key.
-
-### Deposit validation and receipts
-
-The relay MUST process a deposit in this order:
-
-1. Parse the request (code 1 on failure).
-2. Verify the signature and that `from_key` equals the authenticated peer key
-   (code 5 on failure).
-3. If it already holds the deposit's `dm_id`, stored or retained after deletion
-   as described below, return its receipt without further checks or a new debit.
-4. Require an offer for the deposit's tier in its current card (otherwise 17).
-5. Check the offer's size limit, that `created_at` is within ±300 seconds of
-   the relay's clock, `expire_at` against the offer's retention, the
-   per-recipient quota and the per-sender rate, all defined by the relay.
-6. For a non-zero tier, check the prepaid balance (17) and then the in-flight
-   cap of paid deposits (16) in one admission step
-   ([Paid deposits and debits](#paid-deposits-and-debits)).
-
-A deposit is accepted when stored under `inbox_id = keyid(to_key)`; a rejection
-(`inboxRejectedV1`) is not stored. The relay answers a
-`tonnet.inboxReceiptV1{relay_key, dm_id, inbox_id, expire_at}` signed by the
-relay key, with the envelope's `expire_at`, or `inboxRejectedV1{code, message}`.
-Rejections use the [§8](#8-limits-and-errors) codes: 1 malformed; 5 invalid
-signature or `from_key` not the peer key; 3 `created_at` outside ±300 seconds; 9
-size or retention beyond the offer; 16 recipient quota, sender rate or relay
-full; 17 tier or prepaid balance. Depositing the same envelope again returns the
-stored receipt and is not debited again; this is how a client recovers a receipt
-it did not receive. When the relay deletes a message (on ack or at `expire_at`),
-it keeps its `dm_id` and receipt until at least `created_at` + 300 seconds,
-after which a retry is rejected with code 3 anyway; a retry in that window is
-answered as a duplicate and is neither stored nor pushed again.
-
-A receipt shows that the relay accepted the message until `expire_at`; it does
-not prove delivery. The client MUST check the receipt signature, that
-`relay_key` is the authenticated QUIC peer key, and that `dm_id`, `inbox_id` and
-`expire_at` match the envelope. The DM is `stored` at the first valid receipt;
-the client aims for 3 receipts and never deposits to more than 5 relays. Without
-a valid receipt the send fails ([§7](#7-reference-client-api)).
-
-### Inbox rendezvous
+### Find the recipient’s relays
 
 ```text
 inbox_overlay   = H(TL(pub.overlay{name = H("tonnet-inbox" || inbox_id)}))
@@ -594,155 +381,73 @@ dht_key         = dht.key{id = inbox_overlay, name = "nodes", idx = 0}
 rank(relay)     = H(inbox_id || relay_key)            (ascending)
 ```
 
-While a relay holds DMs for an inbox, it stores its self-signed `overlay.node`
-for `inbox_overlay` under `dht_key` with `dht.updateRule.overlayNodes`,
-refreshed every 60 to 100 seconds. The update rule drops entries older than 600
-seconds and keeps what fits in 768 bytes (about five nodes), so, as for any
-overlay ([§3](#3-transport-capabilities-and-discovery)), the DHT value only seeds discovery:
-a holder is a member of `inbox_overlay` and exchanges peers with the holders it
-finds there through `getRandomPeers` wrapped in `overlayQueryV1` for
-`inbox_overlay`. The sender queries `dht_key` first and tops up from the
-rendezvous ranking over the `relays` overlay only as in [Sending](#sending) step 2. The
-recipient queries the same key and also tries the 5 top-ranked relays, the same
-bound as a deposit and as an `overlayNodes` DHT value, querying 3 at a time, and
-asks each holder it reaches for `getRandomPeers` in `inbox_overlay`, considering
-at most 16 advertised nodes. Every relay that accepted a deposit joins
-`inbox_overlay`, so the recipient also finds DMs held by a relay the sender
-chose outside the ranking, even when the DHT value dropped it. Residual risk:
-ranks can be ground, so anyone can create relay keys that rank high for an inbox
-and drop its DMs, or publish under its DHT key to take the five slots. Mixing in
-a relay the sender already uses limits this but does not remove it; public
-overlays give no Sybil resistance ([§1](#1-scope-roles-and-conventions)). Fetches are
-authenticated, and an empty answer costs nothing and is not penalised. The DHT
-record reveals that an inbox currently holds DMs, not who sent them.
+A relay holding messages for an inbox publishes its self-signed `overlay.node` under `dht_key` using `dht.updateRule.overlayNodes`. Refresh it every 60–100 seconds. The update rule discards entries older than 600 seconds and retains what fits in 768 bytes. Holders join `inbox_overlay` and exchange peers using wrapped `getRandomPeers`.
 
-### Fetching and acknowledgement
+The inbox DHT record is an initial list of holders. The sender and recipient use the same ranking over the global `relays` overlay. Rank keys by ascending `rank(relay)`.
 
-The recipient connects to DM relays and proves key ownership:
+### Send a DM
 
-1. `getInboxChallengeV1{inbox_id}` → `inboxChallengeV1{nonce, expire_at}`.
-2. `tonnet.inboxAuthV1{recipient_key, nonce, signature}`, where the signature
-   covers `H(TL(inboxAuthV1.toSign{relay_key, inbox_id, nonce, expire_at}))`
-   and `keyid(recipient_key)` MUST equal `inbox_id`. The proof stays valid
-   on that QUIC connection until `expire_at`. A relay keeps at most 4
-   outstanding challenges per connection, the incoming-stream limit per peer
-   ([§8](#8-limits-and-errors)); beyond that it answers code 16.
-3. `getInboxV1{auth, after, limit}` returns stored envelopes in deposit
-   order, in pages within [§8](#8-limits-and-errors), with `has_more` and
-   `last_seqno`. A relay numbers the deposits of each inbox with a local,
-   increasing `seqno` that is never reused; `last_seqno` is the `seqno` of the
-   page's last envelope, or `after` for an empty page; `after` is the previous
-   page's `last_seqno`, or zero for the initial page. The
-   client keeps one durable cursor per relay and inbox, set to
-   `max(cursor, last_seqno)` after each completed page, so it never moves
-   back. Pushes do not move it (push step 4).
-   Deleting acked messages does not invalidate the cursor.
-4. `inboxAckV1{auth, ids}` after the messages are durably stored locally or
-   dropped by the recipient checks (below), with at most 256 `ids`, the query
-   page maximum.
+1. Resolve the recipient’s canonical identity key, directly or through `msg_id`. Stop on resolution failure.
+2. Choose at most five relays whose cards accept the size. Start with holders listed under the inbox DHT key. If fewer than five are selected, add at most one relay the sender uses for its own inbox, choosing the one with lowest unreliability. Fill remaining slots from the ranking. After a rejection, never search below the top five ranked relays.
+3. Encrypt and sign the envelope. Set `created_at` from the sender’s clock. The interval to `expire_at` must fit the shortest retention offered by the chosen relays.
+4. Send bare `inboxDepositV1{message, tier}` to each selected relay using the sender’s identity key as the QUIC key.
 
-The relay deletes a message on ack or at `expire_at`, whichever comes first.
-Challenge, fetch and ack failures are answered with `inboxChallengeRejectedV1`,
-`inboxPageRejectedV1` or `inboxAckRejectedV1{code, message}`: 18 for a failed or
-expired proof, 1 malformed, 16 rate.
+### Accept a deposit
 
-<a id="dm-push"></a>
+The relay processes these checks in order. On rejection, return `inboxRejectedV1{code, message}` without storing the message.
 
-### Real-time delivery
+| Step | Check | Outcome |
+| --- | --- | --- |
+| 1 | Parse the request. | Malformed → 1. |
+| 2 | Verify the signature and match `from_key` to the authenticated peer. | Failure → 5. |
+| 3 | Look up `dm_id`, including retained receipts after deletion. | If found, return the receipt immediately. No new storage, push or debit. |
+| 4 | Find the requested tier in the current card. | Missing offer → 17. |
+| 5 | Apply the offer and relay limits. | `created_at` outside ±300 s of the relay clock → 3. Excess size or retention → 9. Recipient quota, sender rate or relay full → 16. |
+| 6 | For a paid tier, check the balance and take an in-flight slot in one admission step. | Insufficient balance → 17, then exhausted slots → 16. See [paid deposits](#paid-deposits-and-debits). |
 
-A relay pushes new deposits to
-the connected recipient as one-way `quic.message` objects on its bounded
-outbound queue. Push reuses fetch authentication and adds no query:
+Store the accepted deposit under `inbox_id = keyid(to_key)`. Return a relay-signed `inboxReceiptV1{relay_key, dm_id, inbox_id, expire_at}` with the envelope’s expiry. Delete the message on ack or at expiry, whichever comes first. Retain its ID and receipt until at least `created_at + 300` seconds so a retry within the live window can still return the receipt.
 
-1. A valid `getInboxV1` answered with `has_more = false` subscribes its QUIC
-   connection to that inbox until the proof's `expire_at` or until the
-   connection closes. A connection holds at most one subscription; any later
-   page with `has_more = false`, for the same or another inbox, replaces it.
-2. For each later deposit to the subscribed inbox, the relay sends
-   `tonnet.inboxPushV1{seqno, message}` as a `quic.message` on that
-   connection, in `seqno` order, where `seqno` is the deposit's relay-local
-   number and every pushed `seqno` is above that page's `last_seqno`. The
-   relay assigns the number and queues the push atomically with the deposit,
-   so a deposit is either in the page or pushed. A push has no answer and
-   fits the QUIC message payload limit ([§8](#8-limits-and-errors)).
-3. Pushes share the connection's single outbound queue of 32 slots with every
-   other message sent on it, such as room broadcasts when the node also serves
-   rooms. When the queue is full, the relay closes the connection; the
-   deposits stay stored.
-4. A push does not delete or mark anything: the message stays until ack or
-   `expire_at`, exactly as if fetched. The client accepts an `inboxPushV1`
-   only on a connection where it holds a subscription or has a `getInboxV1`
-   for that inbox outstanding, since the push's stream may complete before
-   the answer of the page that subscribed it (below); it applies the recipient
-   checks below and the same `dm_id` deduplication, and acks with `inboxAckV1`
-   once it has stored or dropped the message. It does not move its fetch cursor:
-   each push is its own QUIC stream and receiving streams are served
-   concurrently, so
-   pushes may complete out of order and a later `seqno` does not prove that
-   earlier ones arrived. Pushes are not debited from a prepaid balance.
-5. A running client subscribes on every relay it fetches from (the 5
-   top-ranked relays and the holders found under its `dht_key` or through
-   `getRandomPeers` in `inbox_overlay`) and renews a
-   subscription before `expire_at` with a new challenge and a `getInboxV1`
-   from its cursor. Pushes are only a fast path: after a reconnect, a closed
-   connection or an expired subscription, the client fetches with
-   `getInboxV1` from its cursor for that relay, so nothing is missed; messages
-   already received by push are deduplicated, or already acked and deleted. A
-   relay that holds DMs outside the ranking is reached once the recipient
-   learns it from the DHT or from another holder.
+The sender verifies the signature, matches `relay_key` to the authenticated QUIC peer, and matches the ID, inbox and expiry to the envelope. The first valid receipt gives the DM status `stored`. Aim for three receipts across at most five relays. With no valid receipt, the send fails. A receipt confirms relay acceptance, not delivery.
 
-<a id="dm-room-nodes"></a>
+### Fetch an inbox
 
-### Room nodes
+Discover inbox holders through the inbox DHT key and peer exchange. Ask every reachable holder for peers in `inbox_overlay` and consider at most 16 advertised nodes. Fetch from the discovered holders and the five top-ranked relays, up to three relays at a time. Empty answers are free and carry no penalty.
 
-Only the DM service handles DMs,
-through bare inbox queries. Sequencers and room replicas MUST NOT accept,
-store, forward or push DMs on room overlays. A `tonnet.broadcast` is dropped
-without forwarding if its source is not a served room key or its data is not
-an accepted canonical room event. Closed types reject unknown constructors
-([§9](#9-tl-schema)). Dropping such a message is not scored; only an invalid
-outer wrapper signature penalises the sending peer. A node with both room
-and DM roles handles DMs only through its DM service.
+1. Request `getInboxChallengeV1{inbox_id}`. The relay returns `inboxChallengeV1{nonce, expire_at}`. Allow at most four outstanding challenges per connection, then answer 16.
+2. Build `inboxAuthV1{recipient_key, nonce, signature}`. Sign `H(TL(inboxAuthV1.toSign{relay_key, inbox_id, nonce, expire_at}))`. Require `keyid(recipient_key) == inbox_id`. The proof is valid only on that QUIC connection until `expire_at`.
+3. Fetch `getInboxV1{auth, after, limit}`. Set `after` to the saved cursor, or zero on first fetch. The relay assigns increasing deposit numbers per inbox and never reuses them. It returns envelopes in deposit order with `has_more`. Set `last_seqno` to the number of the last envelope on this page, or to `after` if the page is empty.
+4. Apply the [recipient checks](#recipient-checks). Acknowledge durably stored or intentionally dropped messages using `inboxAckV1{auth, ids}`, at most 256 IDs per request. After each completed page, save `max(cursor, last_seqno)` durably for this relay and inbox. Deleting acknowledged messages does not invalidate the cursor.
+
+Challenge, fetch and ack use their respective `inboxChallengeRejectedV1`, `inboxPageRejectedV1` and `inboxAckRejectedV1` results. Codes are 18 for invalid or expired proof, 1 for malformed requests and 16 for rate limits.
+
+### Receive live pushes
+
+**Subscribe.** A valid fetch answered with `has_more=false` subscribes that QUIC connection until proof expiry or disconnection. Each connection holds one subscription. A later final page replaces it, even for another inbox.
+
+**Relay.** For each later deposit, assign its number and enqueue `inboxPushV1{seqno, message}` atomically with storage. Each deposit falls in the page or is queued for push. Send one-way `quic.message` objects in sequence order above the page’s `last_seqno`, within the QUIC payload limit. All outbound messages on the connection, including room broadcasts, share 32 queue slots. If full, close the connection and keep the deposits.
+
+**Recipient.** Accept pushes only on a subscribed connection or while a fetch for that inbox is outstanding on it. A push stream may finish before the page response that subscribed it. Apply the same checks and ack as for a fetched envelope. A push neither deletes the deposit nor incurs a debit. **Never advance the fetch cursor on push**: concurrent streams may finish out of order.
+
+**Reconnect.** Subscribe on every relay fetched from, including holders discovered outside the ranking. Renew before expiry with a fresh challenge and a fetch from the saved cursor. After closure, reconnect or subscription expiry, fetch from that cursor. This recovers still-stored deposits and deduplicates messages already received.
 
 ### Recipient checks
 
-For each envelope, fetched or pushed, the client MUST
-verify the sender signature and that `to_key` is its own key, deduplicate by
-`dm_id` across relays, decrypt and validate the plaintext. An envelope that
-fails any of these checks is dropped without being stored or shown and is acked
-like a stored one, and the client goes on with the next envelope and page: the
-relay holds it until ack or `expire_at`, so leaving it unacked would keep it in
-the recipient's inbox quota (code 16) and return it on every fetch. If
-`author_domain` is set, it resolves `msg_id` and shows the alias only if it
-resolves to `from_key`; a failed check drops the claim, not the message. The
-recipient applies no ±300-second timestamp check: `created_at` is shown as
-claimed by the sender. It drops without showing, and acks, an envelope whose
-`expire_at` plus 300 seconds is not after its clock, so a relay that keeps a
-copy past `expire_at` cannot have it shown again once deduplication forgets it.
-The ack is sent to every relay that returned the message. The client remembers
-each accepted `dm_id` until its `expire_at` plus 300 seconds (the deposit
-`created_at` skew); a copy returned later by another relay is not shown again
-but is acked to that relay.
+For every fetched or pushed envelope, verify the sender signature and that `to_key` is the recipient’s own key. Deduplicate by `dm_id` across relays. Decrypt and validate the plaintext.
+
+| Condition | Recipient action |
+| --- | --- |
+| Invalid envelope, failed decryption, invalid plaintext or duplicate ID | Drop without showing or storing another copy. Ack and continue with the next envelope and page. |
+| `expire_at + 300` seconds is at or before the recipient’s clock | Drop without showing and ack. |
+| Signed `author_domain` does not resolve through `msg_id` to `from_key` | Discard the alias only. |
+| Valid new message | Store durably before ack. Display `created_at` as the sender’s claimed time. Do not apply the relay’s ±300 s deposit-time check. |
+
+Ack every relay that returned the message. Remember an accepted ID until its expiry plus 300 seconds. This suppresses duplicate display while still releasing the copy held against each inbox’s quota.
 
 ### Relay connections
 
-A relay closes a client connection after 30 seconds
-without an answered request on it, and a connection that holds an inbox push
-subscription ([Real-time delivery](#dm-push)) after 150 seconds without one.
-Both are measured from the last activity, an answered request or, on a
-subscribed connection, a push sent, or if none from the connection's opening,
-and a connection is never closed for idleness while a request on it is in
-flight. Every request the relay answers counts, including a rejection: inbox
-deposit, challenge, fetch and ack, card, capability, payment and time queries,
-and `getRandomPeers` in the `relays` and inbox overlays. A paid deposit is debited
-when stored and is not refunded if the connection closes before its receipt
-is delivered; the client sends it again on a new connection and gets the
-stored receipt without a new debit ([Paid deposits and debits](#paid-deposits-and-debits)).
+A relay closes an idle client connection after 30 seconds. Use 150 seconds for an inbox subscriber or a room member on a node that also serves DMs. Start the timer when the connection opens. Reset it on every answered request (including rejections) and every push sent to a subscriber. On a combined node, room and DM activity both count. Never close for idleness while a request is in flight.
 
 ### Relay scoring
-
-A client scores the relays it
-uses locally:
 
 | Observation | Effect |
 | --- | --- |
@@ -767,46 +472,25 @@ offends again soon is banned longer. The table is bounded at 4096 entries. When
 it is full, the entry with the lowest `d` is evicted, and among equal `d` the
 least recently updated one.
 
-## 6. Payments
+## 5. Payments
+
+Only DM deposits can incur a charge. Room traffic, peer discovery, card, capability, time, inbox challenge, fetch, push, ack and payment operations are free. Only the deposit tier selects a service offer. The tier on an [overlay wrapper](#connection-profile) must always be zero.
 
 ### Offers and tier selection
 
-Each relay advertises one or more offers in its card. An offer states its tier,
-the services it covers, the maximum object size, retention, request rate,
-per-recipient inbox quota, and the price `price_nanoton` of one unit of
-`unit_bytes` paid bytes (below). All values are defined by each relay; tier 0 is
-free, needs no prepaid balance and ignores `price_nanoton` and `unit_bytes`.
-Payment does not mean unlimited: a paid tier has finite limits and a relay MAY
-refuse a paid request when full.
+A relay card advertises one or more offers with distinct tiers. Each offer sets its maximum object size, retention, request rate and per-recipient quota. A relay may refuse a paid request when full.
 
-An offer's `services` is non-zero, a subset of the card's service bits, and
-never contains bit 4 ([Service bits](#service-bits)). In 0.5.0 its value is
-therefore 2. An offer of a non-zero tier has positive `price_nanoton` and
-`unit_bytes`. A card has at most one offer per tier. A card without bit 4 MUST
-NOT carry an offer of a non-zero tier, and MUST have a `payment_key` of 32
-zero bytes. A card with bit 4 MUST have a non-zero `payment_key` and at least
-one offer of a non-zero tier. A card that breaks any of these rules is
-rejected. Its address list is also subject to the bound in
-[§8](#8-limits-and-errors).
+| Field | Rule |
+| --- | --- |
+| Offer `services` | Nonzero subset of the card’s service bits, excluding bit 4. In 0.5 this gives 2 (DM). |
+| Tier 0 | Free only if the relay offers it. Ignore `price_nanoton` and `unit_bytes`. |
+| Paid tier | Positive `price_nanoton` per positive `unit_bytes`. Requires an offer for that tier and sufficient prepaid balance. |
+| Card without bit 4 | No paid offer. The payment key is 32 zero bytes. |
+| Card with bit 4 | At least one paid offer and a nonzero payment key. |
 
-Only one request is tier-checked: a deposit (`inboxDepositV1`), which uses the
-DM service and names a `tier`. The DM service is free at a relay if and only if
-its tier-0 offer covers it. A deposit of tier T is accepted only when the card
-has a tier-T offer, and for T ≠ 0 only within the client's prepaid balance for
-tier T (below); otherwise it is rejected with code 17. Every other request is
-free and not tier-checked: every query to a sequencer or a room replica (rooms
-are never paid), `getRandomPeers` in any overlay, queries in the global `relays`
-and `public-rooms` overlays, and inbox challenge, fetch and ack, card,
-capability, payment and time queries. Of these, only `overlayQueryV1` carries a
-`tier`, which MUST be 0; a non-zero tier is answered with code 1 (malformed
-request).
+Reject a card that violates these rules or the relay-card address limit. A missing deposit tier or insufficient balance gives code 17 in the [deposit validation order](#accept-a-deposit).
 
-The [deposit validation order](#deposit-validation-and-receipts) applies to
-free and paid deposits.
-
-Paid tiers use the TON Payment Network (TPN). Channel opening, routing and
-on-chain disputes follow TPN and are not specified here. The TPN state,
-conditional and status names below describe the required payment integration.
+Paid tiers use the TON Payment Network (TPN). TPN defines channel opening, routing and on-chain disputes. The following rules define when Messenger credits a payment.
 
 ### Prepaid balances
 
@@ -815,7 +499,7 @@ client key and paid tier. Payments credit it; stored paid deposits debit it. The
 record contains:
 
 - `balance_bytes`: a signed 64-bit count of paid bytes, allowing the bounded
-  overdraft defined under [Paid deposits and debits](#paid-deposits-and-debits);
+  overdraft defined under [paid deposits](#paid-deposits-and-debits);
 - `remainder_nanoton`: paid nanoton not yet converted into units.
 
 The paid bytes of a deposit are the serialized boxed TL bytes of
@@ -852,125 +536,55 @@ independently of whether the balance has been spent.
 
 ### Relay credit procedure
 
-On `relayPaymentV1` the relay MUST perform these steps in order:
+Use this order for `relayPaymentV1`. A retry must be able to recover a balance even after the offer changes or the channel closes.
 
-1. Parse `state` (code 1 on failure), require `Amount > 0` and verify the
-   signature with `channel_key`; otherwise answer 17.
-2. Under a lock per `channel_key`, read `last_credited_amount` and the client
-   key and tier bound by the first credit. Resolve any pending record first
-   ([Pending recovery](#pending-payment-recovery)) and use the updated record. If the channel was credited
-   to another client key or tier, answer 17. If
-   `Amount ≤ last_credited_amount`, return the current balance and stop,
-   before checking the current offer or channel status. This retry remains
-   valid after channel closure.
-3. Require a non-zero `tier` offered in the relay's current card. Read
-   `GetVirtualChannelMeta(channel_key)` and require `meta.Incoming` set,
-   `meta.Outgoing` unset and status `Active`. Parse
-   `meta.Incoming.Conditional` as a `ConditionalVirtualChannel` and require
-   `Capacity ≥ price_nanoton`. Require
-   `GetAction().GetAffectedCoins()[0].BalanceID == GetTONBalanceID()`: prices
-   are in nanoton. Require
-   `GetActiveChannel(meta.Incoming.ChannelAddress)` to succeed and
-   `FindConditional` to find the incoming conditional, by hash, in the base
-   channel's `Their.Data.Conditionals`. Virtual-channel status alone is
-   insufficient: it may remain `Active` after the base channel closes.
-   Finally require `meta.LastKnownResolve` to be nil or its `Amount` to be at
-   most `last_credited_amount`. Otherwise answer 17. This refuses channels
-   opened with a final state, for which collateral is not established by the
-   opening checks.
-4. Require `meta.Incoming.SafeDeadline − now ≥ 300` seconds; otherwise 17.
-5. A relay key MUST NOT share its `payment_key` with another relay key. One
-   node key and store cover every state paid to that payment key, preventing
-   separate credit tables from crediting the same state. The durable
-   `last_credited_amount` is zero only for a channel never credited. Require
-   `Amount ≤ Capacity`; otherwise 17. Set
-   `delta = Amount − last_credited_amount`, which is positive by step 2.
-6. Durably record a pending entry containing `channel_key`, client key, tier,
-   `Amount`, `final`, and the current tier's `price_nanoton` and `unit_bytes`.
-   Call `AddConditionalResolve(channel_key, state)`. Reread the channel and
-   require `LastKnownResolve.Amount` to be at least the submitted `Amount`.
-   On new reads after that call, repeat step 3's `Active` status,
-   `GetActiveChannel` and `FindConditional` checks, and step 4. If all pass,
-   proceed to step 7 using the held `LastKnownResolve.Amount`. Otherwise
-   answer 17. Clear the pending record only if `LastKnownResolve` is nil or
-   its amount is at most `last_credited_amount`; otherwise retain it for
-   recovery and settlement. A successful SDK call alone is insufficient:
-   `AddConditionalResolve` may return success without storing a state.
-7. In one atomic durable write, use the pending record's client key, tier,
-   `final`, price and unit size, and the held `Amount` from step 6 or recovery.
-   Set `delta = Amount − last_credited_amount` and:
-   - store `last_credited_amount = Amount`, binding client key and tier on the
-     first credit, and store `final`;
-   - compute `total = delta + remainder_nanoton`, then add
-     `floor(total / price_nanoton) × unit_bytes` to `balance_bytes`, repaying
-     any overdraft first; use arbitrary precision and saturate at 2⁶³ − 1;
-   - store `remainder_nanoton = total mod price_nanoton` and clear pending.
-   Return `tonnet.relayBalanceV1{tier, balance_bytes}`. Serialize this write
-   with all debits and credits to the same balance, including other channels.
-   Amounts and deltas use arbitrary precision: a TPN `Amount` is a TL-B
-   `VarUInteger 16` of up to 15 bytes. The remainder fits in signed 64 bits
-   because it is below the positive `price_nanoton`.
+1. **Decode and authenticate.** Parse the state (failure → 1). Require positive `Amount` and a valid signature under `channel_key` (failure → 17).
+2. **Handle retries.** Lock the channel key. Resolve any [pending credit](#pending-payment-recovery) first and reread the durable record. A different bound client key or tier → 17. If `Amount ≤ last_credited_amount`, return the current balance immediately.
+3. **Check the offer and collateral.** Require the paid tier in the current card. Read `GetVirtualChannelMeta(channel_key)`. Require all of the following, otherwise return 17:
+   - `meta.Incoming` set, `meta.Outgoing` unset, status `Active`.
+   - `meta.Incoming.Conditional` parses as `ConditionalVirtualChannel`, with `Capacity ≥ price_nanoton` and `GetAction().GetAffectedCoins()[0].BalanceID == GetTONBalanceID()`.
+   - `GetActiveChannel(meta.Incoming.ChannelAddress)` succeeds and `FindConditional` finds the incoming conditional by hash in the base channel’s `Their.Data.Conditionals`.
+   - `meta.LastKnownResolve` is nil or its amount is at most the last credited amount. This excludes channels opened with a final state.
+4. **Check time.** Require `meta.Incoming.SafeDeadline − now ≥ 300` seconds, otherwise 17.
+5. **Check capacity.** Require `Amount ≤ Capacity`, otherwise 17. A payment key belongs to exactly one relay key and its store. Only a never-credited channel starts with `last_credited_amount = 0`.
+6. **Record and verify.** Durably save a pending record with channel key, client key, tier, amount, final flag, current price and unit size. Call `AddConditionalResolve(channel_key, state)` under the lock and reread the channel. Require `LastKnownResolve.Amount ≥ Amount`. On fresh reads, repeat the active status, active base channel, conditional presence and deadline checks. If all checks pass, proceed to [Apply credit](#apply-credit) with the held amount. On failure, answer 17. Clear pending only if the resolve is nil or its amount is at most the last credited amount. Otherwise retain it for recovery and settlement.
+
+### Apply credit
+
+Use the held amount and the pending record’s client key, tier, final flag, price and unit size. Serialize all credits and debits to the same balance across channels. In one durable write:
+
+- On first credit, bind the client key and tier. Store the held amount as the new credited amount and store the final flag.
+- Compute `total = (held amount − previous credited amount) + remainder_nanoton`. Add `floor(total / price_nanoton) × unit_bytes` to `balance_bytes`, repaying overdraft first and saturating at 2⁶³ − 1.
+- Store `total mod price_nanoton` as the new remainder and clear pending.
+
+Return `relayBalanceV1{tier, balance_bytes}`. Use arbitrary precision for amounts and deltas. TPN’s TL-B `VarUInteger 16` can occupy 15 bytes. The remainder fits in signed 64 bits because it is below the positive price.
 
 ### Collectibility
 
-Credit is permitted only on one of these facts, read after TPN
-stored the state:
+Credit requires one of two facts verified **after** TPN stores the state:
 
-- *Held while open:* virtual channel `Active`, base channel accepted by
-  `GetActiveChannel`, incoming conditional present in
-  `Their.Data.Conditionals`, and safe-deadline margin at least 300 seconds.
-  TPN collects `LastKnownResolve` off-chain on `CloseConditional`, or through
-  on-chain settlement if the payer closes the base channel. The safe deadline
-  precedes the conditional deadline by the on-chain close period plus TPN's
-  minimum safe virtual-channel timeout. An older payer state is challenged
-  using the latest one; the payer cannot remove the unexpired conditional
-  without the relay's signature, and cooperative closure is refused while
-  an unexpired conditional remains. Collateral relies on the channel having
-  been opened without a final state, as required above.
-- *Executed off-chain:* virtual-channel status `Closed`. TPN records this in
-  the transaction saving the mutually signed base-channel state that executes
-  the conditional, using the `LastKnownResolve` read when closure set
-  `WantClose`. Concurrent resolve and close calls could overwrite that
-  metadata, so the relay MUST serialize its own calls with the channel lock.
-  Received channels opened with a final state are refused before any call;
-  TPN's other autonomous received-channel close path operates after the base
-  channel leaves `Active`, which the relay's checks detect.
+| Fact | Evidence |
+| --- | --- |
+| Held while open | Virtual channel `Active`, active base channel, incoming conditional present in `Their.Data.Conditionals`, safe-deadline margin ≥300 s. |
+| Executed off-chain | Virtual channel `Closed`. TPN persists this status in the transaction saving the mutually signed base-channel state that executes the conditional, using the resolve held when closure set `WantClose`. |
 
-No other TPN status proves collectibility. TPN exposes no per-conditional
-on-chain execution outcome, and `CloseConditional` may return success when the
-conditional is gone without collecting it. The relay calls both
-`AddConditionalResolve` and `CloseConditional` only under the channel's lock.
+For an open channel without a final opening state, TPN can collect the held resolve through `CloseConditional` or on-chain if the payer closes the base channel. The safe deadline accounts for the on-chain close period and minimum safe virtual-channel timeout. The latest state challenges an older one. The payer cannot remove an unexpired conditional without the relay signature, and cooperative closure is refused while it remains.
+
+Serialize both `AddConditionalResolve` and `CloseConditional` under the channel lock so concurrent calls cannot overwrite the evidence. Reject final-state openings before either call. TPN’s other autonomous received-channel close path starts after the base channel leaves `Active`. No other TPN status establishes collectibility. SDK success alone proves neither storage nor collection, and TPN exposes no per-conditional on-chain execution result.
 
 ### Pending payment recovery
 
-Resolve pending records under the channel lock at startup before
-the settlement scan, and before processing a later payment for that channel.
-Read `GetVirtualChannelMeta`. If `LastKnownResolve.Amount` is at least the
-recorded pending amount and a [collectibility](#collectibility) fact holds on current reads, run
-step 7 with the recorded client key, tier, final flag, price and unit size, and
-the held amount. Do not reapply steps 3–5: later price or offer changes cannot
-undo the recorded payment. TPN may hold a higher state, up to capacity;
-crediting that held amount covers the difference.
+Under the channel lock, recover pending credit at startup before the settlement scan and before processing another payment for that channel. Read `GetVirtualChannelMeta`.
 
-If `LastKnownResolve` is nil or its amount is at most the credited amount, clear
-pending without credit. In every other case, including unreadable channel
-metadata, retain pending and credit nothing. A channel may still become `Closed`
-after the base channel leaves `Active`, so that transition does not justify
-discarding pending. While retained, the unexpected held state prevents a new
-state from passing step 3. Recovery credits at most once after a crash between
-steps 6 and 7, and credits once a permitted fact becomes provable. A retry then
-returns the current balance through step 2.
+| Evidence, in order | Action |
+| --- | --- |
+| Held amount ≥ pending amount **and** a collectibility fact holds on current reads | [Apply credit](#apply-credit) using the held amount, even if it exceeds the pending amount up to channel capacity. Use the recorded terms. Skip new-payment admission checks. |
+| Resolve is nil or held amount ≤ last credited amount | Clear pending without credit. |
+| Anything else, including unreadable metadata | Retain pending and credit nothing. The channel can still become `Closed`. |
 
-**Accepted loss:** if the base channel leaves `Active` before credit and the
-virtual channel never becomes `Closed`, the client is not credited even if TPN
-collects on-chain. TPN provides no corresponding execution outcome to
-distinguish this case from non-collection. This loss, and the loss from opening
-with a final state, are accepted by the client; the relay never credits money
-whose collectibility is unproven.
+An unexpected held state blocks a new payment. Once recovery applies the credit, a retry returns the balance.
 
-Rejections use `tonnet.relayPaymentRejectedV1` with code 1, 16 (relay full) or
-17. Balance answers are unsigned and are used by the client only to decide
-when to top up.
+If the base channel leaves `Active` before credit and the virtual channel never becomes `Closed`, the client receives no credit even if TPN collects on-chain. The client also bears the loss from opening a channel with a final state. Reject payments with `relayPaymentRejectedV1` code 1, 16 (relay full) or 17. The unsigned balance is used only to decide when to top up.
 
 ### Paid deposits and debits
 
@@ -1020,181 +634,9 @@ Settlement is triggered when:
 - a startup scan of stored credited and pending channels finds any of these
   conditions, including stored final flags.
 
-## 7. Reference-client API
+## 6. Wire limits and errors
 
-The standalone client owns keys, networking, discovery, verification and cache.
-Applications integrating the reference client should use that boundary rather
-than duplicate its cryptography. Independent wire-protocol implementations are
-allowed; this API describes the reference engine, not a mandatory Go dependency.
-The terminal UI and command-line interface use the same client engine.
-
-### JSON-RPC transport
-
-`tonnet-messenger run --stdio` exposes newline-delimited JSON-RPC 2.0:
-
-- stdin/stdout contain one UTF-8 JSON message per line; stderr contains logs.
-- EOF, interruption and broken stdio terminate the session cleanly.
-- Keys/hashes are base64url; sequence numbers and message IDs are decimal strings.
-- Timestamps are Unix-second JSON numbers.
-- Private keys and raw TL, DHT or QUIC operations are never exposed.
-
-```json
-{"jsonrpc":"2.0","id":1,"method":"room.join","params":{"reference":"community.ton"}}
-```
-
-### Methods
-
-Optional parameters are marked `?`; no-argument methods accept an empty object.
-
-| Method | Parameters | Result |
-| --- | --- | --- |
-| `client.info` | — | Version, protocol, transports, identity |
-| `identity.get` | — | Identity |
-| `identity.setName` | `name` | Identity |
-| `identity.prepareDomainLink` | `domain` | `Domain, Category, Key, Owner, TxURL` |
-| `identity.confirmDomainLink` | `domain` | Verified identity |
-| `identity.clearDomain` | — | Identity |
-| `identity.reset` | `expected_key` | New identity |
-| `room.resolve` | `reference` | `room` |
-| `room.list` | — | `rooms` |
-| `room.join` | `reference, bootstrap?` | `room, state, connection, presence, timeline` |
-| `room.leave` | `reference` | `left` |
-| `room.getState` | `room` | Verified state |
-| `room.getPending` | `room` | `pending` (operation or `null`) |
-| `room.retryPending` | `room, event_id` | Original committed event |
-| `room.discardPending` | `room, event_id` | `discarded` |
-| `room.getTimeline` | `room, before_seqno?, limit?` | `items, has_more` |
-| `room.sendMessage` | `room, text` | Committed event |
-| `room.setMetadata` | `room, name, description` | Committed event |
-| `room.setWritePolicy` | `room, policy` (`everyone` or `admins`) | Committed event |
-| `room.pin` / `room.unpin` | `room, message_id` | Committed event |
-| `room.grantModerator` / `room.revokeModerator` | `room, identity_key` | Committed event |
-| `room.ban` / `room.unban` | `room, identity_key` | Committed event |
-| `dm.send` | `recipient, text` | DM with `status` and `receipts` |
-
-`reference` accepts a canonical room key or a `.ton` / `.t.me` alias; `room` is
-the canonical key. `recipient` accepts an identity key or alias. `bootstrap` is
-an optional node ADNL ID, not a replacement for the room key. Admin grants
-remain operator-only and are not part of the client API.
-
-`client.info` reports the software release in `version`, plus `protocol:
-"0.5.0"`, `transport: "stdio-jsonrpc"` and `room_transport: "ton-quic"`.
-
-The client fetches its inboxes and keeps their push subscriptions while running,
-and reports received DMs with `dm.message`, which has no `room`.
-
-### Shared JSON objects
-
-All fields below are required unless marked `?`. Numbers in sequence/ID fields
-remain decimal strings; timestamps are Unix-second numbers.
-
-| Object | Fields |
-| --- | --- |
-| Identity | `key, name, domain?` |
-| State | `room, name, description, write_policy, admins[], moderators[], pinned_messages[], revision_seqno, latest_seqno`, plus `banned[]` from `roomStateV3` |
-| Connection | `node_role` (`sequencer` or `relay`, derived from the authenticated key; `relay` denotes a room replica here) |
-| Presence | `room, online_users` |
-| Timeline | `items[]` (events), `has_more` |
-| Room list entry | `room, reference, name, connected` |
-| Event | `room, event_id, seqno, message_id, committed_at, actor, kind`, plus the fields below |
-| DM | `id, peer_key, text, timestamp, direction, author_name, domain?`, plus `status, receipts` for a sent DM |
-| Pending operation | `room, event_id, status` (`uncertain` or `committed`), `timestamp, event` (proposal preview, not a committed event) |
-
-Event `actor` contains `key, name, domain` (empty when absent). Message events
-add `text`; pin/unpin add `target_message_id`; metadata adds `name,
-description`; write-policy adds `write_policy`; role and ban events add
-`subject_key`. Role kinds are `admin-grant`, `admin-revoke`, `moderator-grant`,
-`moderator-revoke`; ban kinds are `ban` and `unban`. Pending previews contain
-`actor, kind` and the corresponding event fields, but no sequence numbers,
-commit time, room or event ID (the latter two are on the pending object). They
-do not prove that a message was committed.
-
-### Notifications and state
-
-| Notification | Data |
-| --- | --- |
-| `client.ready` | `identity` |
-| `identity.changed` | Identity: `key, name, domain?` |
-| `room.connection` | `room, status`; connected state/connection/presence, reconnect attempt or error details |
-| `room.state` | Verified state, including locally verified `latest_seqno` |
-| `room.presence` | `room, online_users` (unsigned, node-local) |
-| `room.event` | `room, event_id, seqno, message_id, committed_at, actor, kind` and event fields |
-| `dm.message` | `id, peer_key, text, timestamp, direction, author_name, domain?` |
-
-`direction` is `sent` or `received`. JSON `connection.node_role` is `sequencer`
-or `relay`; the TL role values are 1 and 2 respectively.
-
-A `sent` DM was deposited on relays; that is not delivery to the recipient.
-`dm.send` returns `status: "stored"` once at least one relay receipt is
-verified; this is still not delivery. `receipts` lists the relay keys of
-verified receipts. Without one it fails with the first rejection, the one from
-the earliest relay in the order of [Sending](#sending) step 2, mapped like any wire code
-([Pending operations](#pending-operations)): numeric `-32010 − code` and its
-symbolic class. For example code 3 gives -32013 `ROOM_REJECTED`, and codes 9, 16
-and 17 give `LIMIT_EXCEEDED`. When no relay was reachable it fails with
-`ROOM_UNAVAILABLE` (-32003). An outgoing DM's optional domain is the recipient
-alias used for resolution. An incoming DM's domain is its signed
-`author_domain`, shown only after the `msg_id` check in
-[§5](#5-direct-messages).
-
-Each state directory contains one private `identity.key` and a versioned SQLite
-cache. Running sessions reconnect saved rooms and persist verified events before
-notifying consumers. Consumers MUST keep reading notifications while operations
-are in progress. `room.leave` removes membership and its cached history;
-navigating an application's screens need not leave a room.
-
-### Pending operations
-
-Error codes and wire-to-API mappings are defined in
-[§8](#reference-client-api-errors).
-
-The client durably journals each canonical proposal before transmission, with
-its identity and pinned genesis. There is at most one unacknowledged operation
-per room. This canonical-operation journal is not a DM sending queue; DMs use
-relay inboxes and the retry/accounting rules in
-[§6](#6-payments) and [§5](#5-direct-messages).
-
-A timeout, broken connection or untrustworthy reply leaves the result unknown.
-Relayed rejections are not signed by the sequencer. A rejection can be treated
-as definitive only on the first attempt directly against the authenticated
-sequencer, excluding ambiguous persistence, availability and canonical-state
-errors. Once an attempt is uncertain, a later rejection does not prove the
-absence of an earlier commit. Unknown rejection codes are protocol errors.
-
-A node that rejects the `overlayQueryV1` wrapper of a submission answers
-`overlayRejectedV1` with code 1 (non-zero tier) or 19 (overlay not served)
-instead of a `SubmitResult` ([Connection profile](#connection-profile)). The
-same definitiveness rule as for `submitRejectedV2` applies: it is definitive,
-and the client clears the journal and returns the mapped error, only on the
-first attempt directly against the authenticated sequencer. From a room replica,
-or on a later attempt, it is uncertain (`SEND_UNCERTAIN`) and the journal is
-kept, since a replica could forward the proposal and still answer 1 or 19.
-
-Retries use the exact original proposal, nonce, timestamp and signature.
-Submitting the same event body while it is pending retries that proposal;
-another body is blocked. Reconnection only reconciles verified history and never
-retransmits automatically. A verified matching commit atomically records a
-`committed` receipt in the journal, retained until the caller retrieves the
-successful result or explicitly discards tracking.
-
-`retryPending` requires a connected room and the current pending event ID. An
-expired timestamp is never refreshed: the sequencer may still return the durable
-duplicate, otherwise the operation remains uncertain. `discardPending` requires
-the matching ID and does not cancel any possible commit. Room leave and identity
-reset require resolving or explicitly discarding pending tracking first.
-Successful calls acknowledge the journal; this is not an exactly-once delivery
-guarantee for consumers that lose a successful JSON-RPC response.
-
-### Timeline pagination
-
-Timeline pages are in ascending display order. To load older events, pass the
-first item's `seqno` as `before_seqno`. Join/timeline responses may return fewer
-items to satisfy the line limit; they then set `has_more=true`. Pagination MUST
-remain gap-free and duplicate-free.
-
-## 8. Limits and errors
-
-### Protocol limits
+### Limits
 
 | Item | Limit |
 | --- | ---: |
@@ -1209,7 +651,6 @@ remain gap-free and duplicate-free.
 | QUIC request or message payload | 64 KiB |
 | QUIC answer object, including framing | 4 MiB |
 | Incoming QUIC streams per peer | 4 |
-| JSON-RPC line, including newline | 64 KiB |
 | Complete boxed broadcast wrapper / freshness | 4096 bytes / ±60 seconds |
 | Live proposal timestamp and DM deposit `created_at` skew | ±300 seconds |
 | Author nonce retention | 24 hours |
@@ -1254,7 +695,169 @@ maxima in this table.
 
 Unknown rejection codes are protocol errors.
 
-### Reference-client API errors
+## 7. Security
+
+Signatures authenticate the signed objects. Replay and state comparison establish the consistency of the history a reader has observed. These checks cannot establish global freshness, prevent censorship or detect every case of a sequencer signing different histories for different readers. Reject invalid signatures, identities, chain links and state transitions. Keep the room private key on the authoritative sequencer.
+
+A signed relay card authenticates its key. A relay can still drop messages. Public overlays have no Sybil resistance: an attacker can generate keys that rank highly for an inbox or occupy its DHT slots. Including a relay the sender already uses reduces that risk. The inbox DHT record reveals that an inbox holds messages, but does not identify their sender.
+
+### DNS resolver trust
+
+The reference client and server use configured TON liteservers. The default SDK policy checks account-state proofs without anchoring the full masterchain proof chain. The liteserver computes the DNS getter remotely. Alias resolution therefore depends on that server and its configuration. Messenger signatures authenticate the resolved key. A historical domain claim records what the sequencer accepted at the time.
+
+### Exclusions
+
+The protocol does not provide consensus, sequencer election, handover, key rotation, protection against a malicious or compromised sequencer, private rooms, media, message editing or deletion, forward secrecy, sender anonymity from relays, multi-device identity, identity backup, post-quantum cryptography or multi-hop tunnels. Rooms require a sequencer.
+
+Reject volatile rooms, name-derived overlays, V1 community objects, wallet attribution and device binding. There is no transport-level session challenge; inbox access uses its own [challenge](#fetch-an-inbox). There is no automatic migration from volatile rooms.
+
+## 8. TL encoding
+
+Use [protocol.tl](protocol.tl) with the standard TON definitions for `PublicKey`,
+`overlay.Certificate` and `adnl.addressList`. Objects use boxed TON TL. Closed
+types MUST reject unknown constructors. Decoders MUST reject trailing bytes.
+Suffixes such as V1, V2 and V3 are part of constructor names. The wire version
+is reported by [capabilities](#capabilities).
+
+For relay cards, room cards, DM envelopes, receipts, inbox proofs and room
+state, the signature is `Ed25519(signer, H(TL(X.toSign)))`. Broadcast wrappers
+use the [broadcast signature](#broadcasts).
+
+The `roomStateV2` constructors apply only to local migration. Current-state
+responses carry `roomStateV3`, including responses to `getRoomStateV2`.
+
+## 9. Reference-client API
+
+The standalone client manages keys, connections, verification and local state. Its terminal UI and CLI use the same engine. Applications can access the engine through JSON-RPC.
+
+### JSON-RPC transport
+
+`tonnet-messenger run --stdio` exposes newline-delimited JSON-RPC 2.0:
+
+- stdin/stdout contain one UTF-8 JSON message per line; stderr contains logs.
+- EOF, interruption and broken stdio terminate the session cleanly.
+- Keys/hashes are base64url; sequence numbers and message IDs are decimal strings.
+- Timestamps are Unix-second JSON numbers.
+- Each line, including the newline, is at most 64 KiB.
+- Private keys and raw TL, DHT or QUIC operations are never exposed.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"room.join","params":{"reference":"community.ton"}}
+```
+
+### Methods
+
+Optional parameters are marked `?`; no-argument methods accept an empty object.
+
+| Method | Parameters | Result |
+| --- | --- | --- |
+| `client.info` | — | Version, protocol, transports, identity |
+| `identity.get` | — | Identity |
+| `identity.setName` | `name` | Identity |
+| `identity.prepareDomainLink` | `domain` | `Domain, Category, Key, Owner, TxURL` |
+| `identity.confirmDomainLink` | `domain` | Verified identity |
+| `identity.clearDomain` | — | Identity |
+| `identity.reset` | `expected_key` | New identity |
+| `room.resolve` | `reference` | `room` |
+| `room.list` | — | `rooms` |
+| `room.join` | `reference, bootstrap?` | `room, state, connection, presence, timeline` |
+| `room.leave` | `reference` | `left` |
+| `room.getState` | `room` | Verified state |
+| `room.getPending` | `room` | `pending` (operation or `null`) |
+| `room.retryPending` | `room, event_id` | Original committed event |
+| `room.discardPending` | `room, event_id` | `discarded` |
+| `room.getTimeline` | `room, before_seqno?, limit?` | `items, has_more` |
+| `room.sendMessage` | `room, text` | Committed event |
+| `room.setMetadata` | `room, name, description` | Committed event |
+| `room.setWritePolicy` | `room, policy` (`everyone` or `admins`) | Committed event |
+| `room.pin` / `room.unpin` | `room, message_id` | Committed event |
+| `room.grantModerator` / `room.revokeModerator` | `room, identity_key` | Committed event |
+| `room.ban` / `room.unban` | `room, identity_key` | Committed event |
+| `dm.send` | `recipient, text` | DM with `status` and `receipts` |
+
+`reference` accepts a canonical room key or a `.ton` / `.t.me` alias; `room` is
+the canonical key. `recipient` accepts an identity key or alias. `bootstrap` is
+an optional node ADNL ID, not a replacement for the room key. Admin grants
+remain operator-only and are not part of the client API.
+
+`client.info` reports the software release in `version`, plus `protocol:
+"0.5.0"`, `transport: "stdio-jsonrpc"` and `room_transport: "ton-quic"`.
+
+### Shared JSON objects
+
+All fields are required unless marked `?`.
+
+| Object | Fields |
+| --- | --- |
+| Identity | `key, name, domain?` |
+| State | `room, name, description, write_policy, admins[], moderators[], pinned_messages[], revision_seqno, latest_seqno`, plus `banned[]` from `roomStateV3` |
+| Connection | `node_role` (`sequencer` or `relay`, derived from the authenticated key; `relay` denotes a room replica here) |
+| Presence | `room, online_users` |
+| Timeline | `items[]` (events), `has_more` |
+| Room list entry | `room, reference, name, connected` |
+| Event | `room, event_id, seqno, message_id, committed_at, actor, kind`, plus the fields below |
+| DM | `id, peer_key, text, timestamp, direction, author_name, domain?`, plus `status, receipts` for a sent DM |
+| Pending operation | `room, event_id, status` (`uncertain` or `committed`), `timestamp, event` (proposal preview, not a committed event) |
+
+Event `actor` contains `key, name, domain` (empty when absent). Message events
+add `text`; pin/unpin add `target_message_id`; metadata adds `name,
+description`; write-policy adds `write_policy`; role and ban events add
+`subject_key`. Role kinds are `admin-grant`, `admin-revoke`, `moderator-grant`,
+`moderator-revoke`; ban kinds are `ban` and `unban`. Pending previews contain
+`actor, kind` and the corresponding event fields, but no sequence numbers,
+commit time, room or event ID (the latter two are on the pending object). They
+do not prove that a message was committed.
+
+### Notifications
+
+| Notification | Payload |
+| --- | --- |
+| `client.ready` | `identity` |
+| `identity.changed` | Identity |
+| `room.connection` | `room, status` and connected state/connection/presence, reconnect attempt or error details |
+| `room.state` | Verified State |
+| `room.presence` | Presence (unsigned, node-local) |
+| `room.event` | Event |
+| `dm.message` | DM fields `id, peer_key, text, timestamp, direction, author_name, domain?`. No room field. |
+
+For room connections the JSON value `sequencer` corresponds to TL role 1. JSON `relay` corresponds to TL role 2 and denotes a room replica.
+
+### Direct messages in the API
+
+While running, the client fetches its inboxes and maintains push subscriptions. `direction` is `sent` or `received`. A sent DM includes `status: "stored"` and the keys of relays whose receipts were verified. This status confirms deposit only. The optional outgoing domain is the recipient alias used for resolution. The incoming domain is the signed sender alias, shown only after verification.
+
+Without a valid receipt, return the first rejection in [relay selection order](#send-a-dm), using the [wire-to-API mapping](#api-errors). If no relay was reachable, return local `ROOM_UNAVAILABLE` (−32003).
+
+### Identity and local state
+
+Each state directory holds one private `identity.key` and a versioned SQLite cache. Sessions reconnect saved rooms and persist verified events before notifying consumers. Consumers MUST keep reading notifications while operations are in progress. `room.leave` removes membership and cached history. Navigation between screens need not leave the room.
+
+Reset creates a new identity. Roles do not transfer. Clear the linked domain, preserve the display name and public-room cache, then reconnect using the new key.
+
+### Pending room operations
+
+Before transmitting a canonical proposal, durably journal it with its identity and pinned genesis. Allow at most one unacknowledged operation per room. DMs use relay receipts separately.
+
+| Submission outcome | Journal action |
+| --- | --- |
+| Verified matching commit | Atomically record a `committed` receipt. Retain it until the caller retrieves success or explicitly discards tracking. |
+| Known rejection other than codes 10, 12 and 14 on the first attempt directly against the authenticated sequencer | Clear the journal and return the mapped error. |
+| Code 10, 12 or 14, timeout, broken connection, untrustworthy reply, rejection from a replica or rejection after an uncertain attempt | Keep tracking. A later rejection cannot disprove a prior commit. Replica rejections lack a sequencer signature. |
+
+The same rule applies to `overlayRejectedV1` codes 1 and 19. A replica may forward a submission before returning a wrapper rejection. On a relayed or later attempt the result is `SEND_UNCERTAIN`. Unknown rejection codes are protocol errors.
+
+Retries reuse the original proposal, nonce, timestamp and signature. The same event body retries the pending proposal; another body is blocked. Reconnection reconciles verified history and never retransmits automatically.
+
+`retryPending` requires a connected room and matching event ID. Never refresh an expired timestamp: the sequencer can still return a durable duplicate; otherwise the operation remains uncertain. `discardPending` requires the matching ID and stops tracking without cancelling a possible commit. Before room leave or identity reset, resolve or explicitly discard pending tracking. A successful call acknowledges the journal. If a consumer loses its JSON-RPC response it has no exactly-once delivery guarantee.
+
+### Timeline pagination
+
+Timeline pages are in ascending display order. To load older events, pass the
+first item's `seqno` as `before_seqno`. Join/timeline responses may return fewer
+items to satisfy the line limit; they then set `has_more=true`. Pagination MUST
+remain gap-free and duplicate-free.
+
+### API errors
 
 JSON-RPC errors use `error.code`, `error.message` and symbolic
 `error.data.code`. Wire rejection codes are a separate namespace. Clients
@@ -1289,230 +892,3 @@ The numeric code identifies the wire rejection; the symbol is a class. For
 example `SEQUENCER_UNAVAILABLE` is -32022 for wire code 12 and -32030 for the
 local failure. Unknown wire codes, including those above 19, are
 `PROTOCOL_ERROR`.
-
-## 9. TL schema
-
-Objects are boxed TON TL. Integers, bytes and vectors use their declared TL
-representation. Closed types MUST reject unknown constructors; decoders MUST
-reject trailing bytes. Constructor suffixes such as V1, V2 and V3 are part of
-their declared names; they are not the negotiated wire protocol version.
-
-### Room objects and queries
-
-```tl
-tonnet.roomWritePolicyV1 anyone_can_write:Bool = tonnet.RoomWritePolicy;
-
-tonnet.roomGenesisV2 room_key:int256 node_key:int256 created_at:long
-    name:string description:string write_policy:tonnet.RoomWritePolicy
-    initial_admins:(vector int256) signature:bytes = tonnet.RoomGenesis;
-tonnet.roomGenesisV2.toSign room_key:int256 node_key:int256 created_at:long
-    name:string description:string write_policy:tonnet.RoomWritePolicy
-    initial_admins:(vector int256) = tonnet.RoomGenesisToSign;
-
-tonnet.roomStateV2 room_id:int256 revision_seqno:long revision_hash:int256
-    name:string description:string write_policy:tonnet.RoomWritePolicy
-    admins:(vector int256) moderators:(vector int256)
-    pinned_messages:(vector long) signature:bytes = tonnet.RoomState;
-tonnet.roomStateV2.toSign room_id:int256 revision_seqno:long
-    revision_hash:int256 name:string description:string
-    write_policy:tonnet.RoomWritePolicy admins:(vector int256)
-    moderators:(vector int256) pinned_messages:(vector long)
-    = tonnet.RoomStateToSign;
-tonnet.roomStatsV2 online_users:int replica_seqno:long replica_hash:int256
-    node_role:int ready:Bool = tonnet.RoomStats;
-tonnet.roomStateResultV2 state:tonnet.RoomState stats:tonnet.RoomStats
-    = tonnet.RoomStateResult;
-
-tonnet.eventMessageV2 text:string = tonnet.EventBody;
-tonnet.eventPinV2 message_id:long = tonnet.EventBody;
-tonnet.eventUnpinV2 message_id:long = tonnet.EventBody;
-tonnet.eventMetadataV2 name:string description:string = tonnet.EventBody;
-tonnet.eventAdminGrantV2 subject_key:int256 = tonnet.EventBody;
-tonnet.eventAdminRevokeV2 subject_key:int256 = tonnet.EventBody;
-tonnet.eventModeratorGrantV2 subject_key:int256 = tonnet.EventBody;
-tonnet.eventModeratorRevokeV2 subject_key:int256 = tonnet.EventBody;
-tonnet.eventWritePolicyV2 anyone_can_write:Bool = tonnet.EventBody;
-
-tonnet.eventProposalV2 room_id:int256 author_key:int256 author_name:string
-    author_domain:string nonce:int256 timestamp:long body:tonnet.EventBody
-    signature:bytes = tonnet.EventProposal;
-tonnet.eventProposalV2.toSign room_id:int256 node_key:int256
-    author_key:int256 author_name:string author_domain:string nonce:int256
-    timestamp:long body_hash:int256 = tonnet.EventProposalToSign;
-
-tonnet.committedEventV2 seqno:long message_id:long previous_hash:int256
-    proposal:tonnet.EventProposal committed_at:long signature:bytes
-    = tonnet.CommittedEvent;
-tonnet.committedEventV2.toSign seqno:long message_id:long
-    previous_hash:int256 proposal_hash:int256 committed_at:long
-    = tonnet.CommittedEventToSign;
-
-tonnet.submitEventV2 proposal:tonnet.EventProposal = tonnet.SubmitResult;
-tonnet.submitAcceptedV2 event:tonnet.CommittedEvent = tonnet.SubmitResult;
-tonnet.submitDuplicateV2 event:tonnet.CommittedEvent = tonnet.SubmitResult;
-tonnet.submitRejectedV2 code:int message:string = tonnet.SubmitResult;
-
-tonnet.getRoomGenesisV2 = tonnet.RoomGenesis;
-tonnet.getRoomStateV2 = tonnet.RoomStateResult;
-tonnet.getEventsV2 after_seqno:long limit:int = tonnet.EventList;
-tonnet.eventListV2 events:(vector tonnet.CommittedEvent) has_more:Bool
-    = tonnet.EventList;
-tonnet.getMessagesRecentV2 limit:int = tonnet.MessageList;
-tonnet.getMessagesBeforeV2 message_id:long limit:int = tonnet.MessageList;
-tonnet.messageListV2 messages:(vector tonnet.CommittedEvent) has_more:Bool
-    = tonnet.MessageList;
-
-tonnet.batchV2 queries:(vector bytes) = tonnet.BatchResult;
-tonnet.batchItemV2 code:int data:bytes = tonnet.BatchItem;
-tonnet.batchResultV2 items:(vector tonnet.BatchItem) = tonnet.BatchResult;
-```
-
-### Broadcast wrapper and time query
-
-`PublicKey` and `overlay.Certificate` use the standard TON declarations.
-
-```tl
-tonnet.broadcast src:PublicKey certificate:overlay.Certificate flags:int
-    data:bytes date:int signature:bytes = tonnet.Broadcast;
-tonnet.broadcast.id src:int256 data_hash:int256 flags:int = tonnet.broadcast.Id;
-tonnet.broadcast.toSign hash:int256 date:int = tonnet.broadcast.ToSign;
-tonnet.getTime = tonnet.Time;
-tonnet.time now:int = tonnet.Time;
-```
-
-### Relay, inbox and state objects
-
-Each signed object's `.toSign` is declared below; its signature is
-`Ed25519(signer, H(TL(X.toSign)))`. `adnl.addressList` uses the standard TON
-declaration.
-
-```tl
-tonnet.relayOfferV1 tier:int services:int max_object_bytes:int
-    retention_seconds:int requests_per_minute:int inbox_quota_bytes:long
-    price_nanoton:long unit_bytes:long = tonnet.RelayOffer;
-tonnet.relayCardV1 relay_key:int256 addrs:adnl.addressList services:int
-    payment_key:int256 offers:(vector tonnet.RelayOffer) version:int
-    signature:bytes = tonnet.RelayCard;
-tonnet.relayCardV1.toSign relay_key:int256 addrs:adnl.addressList
-    services:int payment_key:int256 offers:(vector tonnet.RelayOffer)
-    version:int = tonnet.RelayCardToSign;
-tonnet.roomCardV1 room_key:int256 node_key:int256 alias:string name:string
-    description:string version:int signature:bytes = tonnet.RoomCard;
-tonnet.roomCardV1.toSign room_key:int256 node_key:int256 alias:string
-    name:string description:string version:int = tonnet.RoomCardToSign;
-tonnet.relayPaymentV1 tier:int channel_key:int256 state:bytes final:Bool
-    = tonnet.RelayPaymentResult;
-tonnet.relayBalanceV1 tier:int balance_bytes:long = tonnet.RelayPaymentResult;
-tonnet.relayPaymentRejectedV1 code:int message:string
-    = tonnet.RelayPaymentResult;
-
-tonnet.getRelayCardV1 = tonnet.RelayCard;
-tonnet.getRoomCardsV1 limit:int = tonnet.RoomCardList;
-tonnet.roomCardListV1 cards:(vector tonnet.RoomCard) = tonnet.RoomCardList;
-
-tonnet.overlayQueryV1 overlay:int256 tier:int query:bytes = Object;
-tonnet.overlayRejectedV1 code:int message:string = Object;
-
-tonnet.getCapabilities = tonnet.Capabilities;
-tonnet.capabilities version_major:int version_minor:int flags:int
-    = tonnet.Capabilities;
-
-tonnet.eventBanV1 subject_key:int256 = tonnet.EventBody;
-tonnet.eventUnbanV1 subject_key:int256 = tonnet.EventBody;
-tonnet.roomStateV3 room_id:int256 revision_seqno:long revision_hash:int256
-    name:string description:string write_policy:tonnet.RoomWritePolicy
-    admins:(vector int256) moderators:(vector int256)
-    pinned_messages:(vector long) banned:(vector int256) signature:bytes
-    = tonnet.RoomState;
-tonnet.roomStateV3.toSign room_id:int256 revision_seqno:long
-    revision_hash:int256 name:string description:string
-    write_policy:tonnet.RoomWritePolicy admins:(vector int256)
-    moderators:(vector int256) pinned_messages:(vector long)
-    banned:(vector int256) = tonnet.RoomStateToSign;
-
-tonnet.directMessageV3 from_key:int256 to_key:int256 author_name:string
-    author_domain:string created_at:long expire_at:long ciphertext:bytes
-    signature:bytes = tonnet.DirectMessage;
-tonnet.directMessageV3.toSign from_key:int256 to_key:int256
-    author_name:string author_domain:string created_at:long expire_at:long
-    ciphertext:bytes = tonnet.DirectMessageToSign;
-tonnet.inboxDepositV1 message:tonnet.DirectMessage tier:int
-    = tonnet.DepositResult;
-tonnet.inboxReceiptV1 relay_key:int256 dm_id:int256 inbox_id:int256
-    expire_at:long signature:bytes = tonnet.DepositResult;
-tonnet.inboxReceiptV1.toSign relay_key:int256 dm_id:int256 inbox_id:int256
-    expire_at:long = tonnet.InboxReceiptToSign;
-tonnet.inboxRejectedV1 code:int message:string = tonnet.DepositResult;
-
-tonnet.getInboxChallengeV1 inbox_id:int256 = tonnet.InboxChallenge;
-tonnet.inboxChallengeV1 nonce:int256 expire_at:long = tonnet.InboxChallenge;
-tonnet.inboxChallengeRejectedV1 code:int message:string
-    = tonnet.InboxChallenge;
-tonnet.inboxAuthV1 recipient_key:int256 nonce:int256 signature:bytes
-    = tonnet.InboxAuth;
-tonnet.inboxAuthV1.toSign relay_key:int256 inbox_id:int256 nonce:int256
-    expire_at:long = tonnet.InboxAuthToSign;
-tonnet.getInboxV1 auth:tonnet.InboxAuth after:long limit:int
-    = tonnet.InboxPage;
-tonnet.inboxPageV1 messages:(vector tonnet.DirectMessage) has_more:Bool
-    last_seqno:long = tonnet.InboxPage;
-tonnet.inboxPageRejectedV1 code:int message:string = tonnet.InboxPage;
-tonnet.inboxAckV1 auth:tonnet.InboxAuth ids:(vector int256)
-    = tonnet.InboxAck;
-tonnet.inboxAckedV1 deleted:int = tonnet.InboxAck;
-tonnet.inboxAckRejectedV1 code:int message:string = tonnet.InboxAck;
-tonnet.inboxPushV1 seqno:long message:tonnet.DirectMessage
-    = tonnet.InboxPush;
-```
-
-Service-bit meanings are defined in [§3](#service-bits); offer masks,
-payment-key constraints, tier selection and payment results in
-[§6](#6-payments). `getRoomCardsV1.limit` follows the query-page rule; card
-address lists and `inboxAckV1.ids` follow their bounds in
-[§8](#8-limits-and-errors). Inbox `after`, `last_seqno` and
-`inboxPushV1.seqno` use the relay-local deposit sequence described in
-[Fetching and acknowledgement](#fetching-and-acknowledgement). `inboxPushV1`
-is a one-way `quic.message` on a subscribed connection ([Real-time
-delivery](#dm-push)).
-
-## 10. Security assumptions and exclusions
-
-### Verification guarantees and key custody
-
-Messages are off-chain; TON provides discovery and DNS names, not message
-consensus. Verification proves the signatures and consistency of the observed
-chain. It does not prove global freshness, prevent censorship or stop a
-sequencer from signing different branches for different clients. A self-signed
-relay announcement authenticates its node key, not its honesty. Public overlays
-provide no Sybil-resistance guarantee.
-
-Any invalid signature, identity, sequence link or canonical-state transition
-MUST fail closed. A room private key MUST remain on its authoritative
-sequencer and MUST NOT reach clients, room replicas or relays.
-
-### DNS resolver trust
-
-The reference client and server use the configured TON liteservers. The SDK's
-default proof policy checks account-state proofs but does not anchor the
-complete masterchain proof chain, and the DNS getter result is computed
-remotely rather than verified by local TVM execution. A resolved alias
-therefore depends on these liteservers and the selected configuration.
-Messenger signatures authenticate the resulting key, not the user's intended
-name independently of that resolver. Historical domain claims attest what the
-sequencer accepted then; they are not fresh proofs of domain ownership.
-
-### Exclusions
-
-**Not provided:** consensus, sequencer election, handover or key rotation,
-private rooms, media, editing/deletion, forward secrecy, multi-device identity
-or an identity-backup protocol.
-
-Volatile rooms, name-derived overlays, V1 community objects, wallet attribution,
-device binding and session challenges are not accepted. There is no automatic
-migration from volatile rooms.
-
-- Post-quantum cryptography.
-- Hiding the sender of a DM from relays.
-- Stolen sequencer key, malicious sequencer, equivocation (different signed
-  branches for different readers) and sequencer handover.
-- Rooms without a sequencer and multi-hop tunnels.
